@@ -13,3 +13,17 @@ yedekler/
 
 # Raporlarda ekip üyelerinin öğrenci numaraları var: herkese açık depoya konmaz
 raporlar/
+
+# veri_aktar çıktıları: tam günlük model ve test çıktıları depoya girmez (proje kararı, 22.11.2026).
+# Küçük, anonim örnekler ornek_veri/ klasöründedir (gosteri_gunu('ornek') üretir).
+ciktilar/
+
+# Röle adaptörünün çalışma dosyaları (gelen komutlar, cevaplar, kanıtlar, defter): depoya girmez
+role_komut/
+
+# Testlerin her çalıştırmada ürettiği sonuç dosyaları: depoya girmez (28.11.2026).
+# Hangi commit'e ait oldukları kabul_paketi zip'inde (manifesto.json) kayıtlıdır.
+testler/*_sonuclari.md
+testler/*_sonuclari.xlsx
+testler/olay_kayitlari.md
+testler/guc_kalitesi_olaylari.md

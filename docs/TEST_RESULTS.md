@@ -1,5 +1,27 @@
 # Test ve Doğrulama Sonuçları
 
+## Final aday kabul kanıtları
+
+- **Aday hazırlığı:** `cdb6989e153018a92002625c2e9677b5a9b28cde` üzerinde
+  `PASS_FOR_INDEPENDENT_REVIEW`. Node otomatik paketinde 34 test ve ayrı TCP sağlık testinde
+  bir test geçti. Node Contract 1.0 fixture'ları sentetik yazılım regresyon verisidir.
+- **Yeni MATLAB çalıştırması:** `43b1d5f6ba7fe93fb3b21f5eef3faa74077e1238` üzerinde MATLAB
+  R2026b ile **195/195** temel kontrol (`93/39/23/26/7/7`) ve **17/17** röle adaptörü kontrolü
+  geçti. Bu 212/212 sonucu 28 Kasım kabul paketine aittir. Geliştirme devrindeki tarihsel
+  195/195 kaydı ayrı bir çalıştırmadır. Adayın `simulink/` ağacı test edilen sürümle eşleşir.
+- **MATLAB export ve yazılım kabulü:** `veri_aktar.m` ile üretilen model ve test paketlerinin
+  her birinde 1.440 ölçüm var. Olay sayıları sırasıyla 0 ve 15. Değiştirilmemiş paketlerle
+  Contract 1.0, hash, API/SQLite importu, rollback, mükerrer kayıt koruması, 1440/96/24
+  toplulaştırma, faturalama, kaynak bilgisi ve HAN kontrolleri geçti. Codex, Tarık için
+  tanımlanan entegrasyon kontrollerini kullanıcı isteğiyle çalıştırdı. Veriler MATLAB
+  simülasyonuna aittir.
+- **Röle kabulü:** Yazılım protokolü testleri ile model çalıştırması ayrı kanıtlardır.
+  Gerçek model çalıştırmasında 12:00 kesme ve 18:20 enerji verme uygulandı. 18:10 enerji verme
+  isteği maske 2 ile reddedildi. H testleri eksik/geçersiz maske, loglama ve model çalıştırma
+  hatalarında `applied` üretilmediğini doğruladı.
+
+## Tarihsel yazılım temel testi
+
 Doğrulama tarihi: 19 Kasım 2026
 
 İncelenen kaynak commit: `a005f26580549d4f65435c7d8085dd7007ca6401`

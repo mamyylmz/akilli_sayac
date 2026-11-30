@@ -28,7 +28,7 @@ temp/
 
 # Local simulation/import data
 fixtures/private/
-imports/private/
+imports/
 simulation-output/
 
 # Personal reports and editor metadata

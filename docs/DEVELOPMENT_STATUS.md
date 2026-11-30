@@ -173,6 +173,9 @@ typecheck, lint, test ve build adımları aynı sürümlerle ayrı ayrı çalı�
 
 ## 13. Kalan veya engellenen işler
 
+Bu bölüm ve bölüm 14, yazılım devrindeki tarihsel durumu kaydeder. Final aday için yeni kabul
+kanıtları [Test ve Doğrulama Sonuçları](TEST_RESULTS.md#final-aday-kabul-kanıtları) bölümündedir.
+
 - Gerçek 1440 satırlık üretim paketi Git politikasına göre depoda bulunmuyor. Yazılımın ürettiği
   1440 satırlık sözleşme fixture'ı test edildi; Simulink'ten dışarı alınmış tam gün dosyasıyla son
   kabul bağımsız test ekibinde yapılmalıdır.
@@ -201,6 +204,8 @@ typecheck, lint, test ve build adımları aynı sürümlerle ayrı ayrı çalı�
 9. Eski HMAC AMI replay/idempotency ve mikrolira hassasiyet testleri geçmeye devam etmeli.
 
 ## 16. PR hazırlığı
+
+Aşağıdaki notlar ilk yazılım devrindeki PR hazırlığını anlatır.
 
 Değişiklikler `feature/software-simulink-integration` dalında, `main` dışında hazırlanmıştır.
 `main`e doğrudan merge veya public GitHub push yapılmamıştır. PR, yazılım temelini yeniden getiren

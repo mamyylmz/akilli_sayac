@@ -34,7 +34,9 @@ Durumların anlamı:
 
 ## Simulink yanıtı
 
-Model tarafındaki gelecekteki adaptör en az aşağıdaki yanıtı üretmelidir:
+Model tarafındaki `simulink/role_adaptoru.m` dosya tabanlı akışta aşağıdaki biçimde yanıt üretir.
+Yazılımın varsayılan yerel adaptörü `pending` döndürür. MATLAB kabul çalıştırması model tarafındaki
+dosya akışını ayrı olarak doğrular.
 
 ```json
 {
@@ -51,8 +53,11 @@ Model tarafındaki gelecekteki adaptör en az aşağıdaki yanıtı üretmelidir
 
 Red yanıtı `status: rejected`, mevcut röle durumu, kararlı bir red kodu ve kullanıcıya gösterilebilir kısa bir neden içermelidir. Süresi geçmiş komut uygulanmamalıdır.
 
-## Model tarafında beklenen görev
+## Model tarafındaki doğrulama
 
-Simulink geliştiricisi, mevcut koruma mantığını değiştirmeden onaylı komut girişini ve sonuç çıkışını modele bağlamalıdır. Dosya tabanlı yerel adaptör kullanılırsa komut ve yanıt dosyaları geçici ada yazılıp atomik yeniden adlandırılmalı; kısmi dosyalar tüketilmemeli; her `command_id` en fazla bir kez uygulanmalıdır. Modelin koruma kararı yazılım isteğinden önceliklidir.
+`Kesme_Testi → Role_Komut → Koruma_Mantigi` sinyal yolu model kabulünde doğrulandı. Modelin
+koruma kararı yazılım isteğinden önceliklidir. Model çalıştırma veya loglama hatasında ya da
+koruma maskesi eksik veya geçersizse adaptör `applied` üretmez. Kabul sonuçları
+[Test ve Doğrulama Sonuçları](TEST_RESULTS.md#final-aday-kabul-kanıtları) bölümündedir.
 
 Ölçüm CSV/JSON importu bu protokolden bağımsızdır. Geçmiş bir CSV paketini içe aktarmak röle komutu oluşturmaz veya mevcut komut durumunu değiştirmez.

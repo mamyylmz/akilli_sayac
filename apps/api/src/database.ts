@@ -330,6 +330,42 @@ export class MeterDatabase {
       .run(meterId, now, now);
   }
 
+  setMeterState(
+    meterId: string,
+    state: {
+      relayState?: "energized" | "deenergized" | "unknown";
+      gridState?: "available" | "outage" | "unknown";
+      overloadActive?: boolean;
+    },
+    now = new Date().toISOString(),
+  ): void {
+    this.ensureMeter(meterId, now);
+    const existing = this.getMeterStatus(meterId);
+    if (!existing) return;
+    this.#database
+      .prepare(
+        `UPDATE meters SET
+           relay_state = ?,
+           grid_state = ?,
+           overload_active = ?,
+           updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        state.relayState ?? existing.relayState,
+        state.gridState ?? existing.gridState,
+        state.overloadActive !== undefined
+          ? state.overloadActive
+            ? 1
+            : 0
+          : existing.overloadActive
+            ? 1
+            : 0,
+        now,
+        meterId,
+      );
+  }
+
   ingestEnvelope(envelope: AmiEnvelope): { inserted: boolean; existingPacketId?: string } {
     const existing = this.#database
       .prepare(
@@ -876,6 +912,41 @@ export class MeterDatabase {
       .get(commandId);
   }
 
+  getControlCommand(commandId: string):
+    | {
+        command_id: string;
+        meter_id: string;
+        actor_id: string;
+        requested_state: "energized" | "deenergized";
+        reason: string;
+        created_at: string;
+        expires_at: string;
+        status: "pending" | "completed";
+        protocol_status: string;
+      }
+    | undefined {
+    return this.#database
+      .prepare(
+        `SELECT command_id, meter_id, actor_id, requested_state, reason,
+                created_at, expires_at, status, protocol_status
+         FROM control_commands
+         WHERE command_id = ?`,
+      )
+      .get(commandId) as
+      | {
+          command_id: string;
+          meter_id: string;
+          actor_id: string;
+          requested_state: "energized" | "deenergized";
+          reason: string;
+          created_at: string;
+          expires_at: string;
+          status: "pending" | "completed";
+          protocol_status: string;
+        }
+      | undefined;
+  }
+
   beginCommand(command: ControlCommand): boolean {
     const existing = this.#database
       .prepare("SELECT command_id FROM control_commands WHERE command_id = ?")
@@ -939,7 +1010,14 @@ export class MeterDatabase {
         .prepare(
           `INSERT INTO command_results (
              id, command_id, meter_id, completed_at, outcome, code, relay_state, message, result_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(command_id) DO UPDATE SET
+             completed_at = excluded.completed_at,
+             outcome = excluded.outcome,
+             code = excluded.code,
+             relay_state = excluded.relay_state,
+             message = excluded.message,
+             result_json = excluded.result_json`,
         )
         .run(
           result.id,
@@ -952,11 +1030,11 @@ export class MeterDatabase {
           result.message,
           JSON.stringify(result),
         );
+      const isTerminal = result.outcome !== "pending" && result.outcome !== "accepted";
+      const dbStatus = isTerminal ? "completed" : "pending";
       this.#database
-        .prepare(
-          "UPDATE control_commands SET status = 'completed', protocol_status = ? WHERE command_id = ?",
-        )
-        .run(result.outcome, command.commandId);
+        .prepare("UPDATE control_commands SET status = ?, protocol_status = ? WHERE command_id = ?")
+        .run(dbStatus, result.outcome, command.commandId);
       if (result.outcome === "applied") {
         this.#database
           .prepare("UPDATE meters SET relay_state = ?, updated_at = ? WHERE id = ?")
@@ -965,7 +1043,7 @@ export class MeterDatabase {
       this.#insertAudit(
         command.meterId,
         command.actorId,
-        "relay.command.completed",
+        isTerminal ? "relay.command.completed" : "relay.command.queued",
         result.completedAt,
         {
           commandId: command.commandId,
@@ -974,6 +1052,106 @@ export class MeterDatabase {
         },
       );
       this.#database.exec("COMMIT");
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  updateCommandResult(result: {
+    commandId: string;
+    completedAt: string;
+    status: "applied" | "rejected" | "duplicate" | "pending";
+    code: CommandResult["code"];
+    relayState: "energized" | "deenergized" | "unknown";
+    message: string;
+  }): boolean {
+    const existing = this.#database
+      .prepare(
+        "SELECT command_id, meter_id, actor_id, requested_state, protocol_status FROM control_commands WHERE command_id = ?",
+      )
+      .get(result.commandId) as
+      | {
+          command_id: string;
+          meter_id: string;
+          actor_id: string;
+          requested_state: string;
+          protocol_status: string;
+        }
+      | undefined;
+    if (!existing) return false;
+
+    if (existing.protocol_status === "applied" || existing.protocol_status === "rejected") {
+      return false;
+    }
+
+    const commandResult: CommandResult = {
+      schemaVersion: "1.0.0",
+      id: result.commandId,
+      commandId: result.commandId,
+      meterId: existing.meter_id,
+      completedAt: result.completedAt,
+      outcome: result.status,
+      code: result.code,
+      relayState: result.relayState,
+      message: result.message,
+    };
+
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      this.#database
+        .prepare(
+          `INSERT INTO command_results (
+             id, command_id, meter_id, completed_at, outcome, code, relay_state, message, result_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(command_id) DO UPDATE SET
+             completed_at = excluded.completed_at,
+             outcome = excluded.outcome,
+             code = excluded.code,
+             relay_state = excluded.relay_state,
+             message = excluded.message,
+             result_json = excluded.result_json`,
+        )
+        .run(
+          commandResult.id,
+          commandResult.commandId,
+          commandResult.meterId,
+          commandResult.completedAt,
+          commandResult.outcome,
+          commandResult.code,
+          commandResult.relayState,
+          commandResult.message,
+          JSON.stringify(commandResult),
+        );
+      this.#database
+        .prepare(
+          "UPDATE control_commands SET status = 'completed', protocol_status = ? WHERE command_id = ?",
+        )
+        .run(result.status, result.commandId);
+      if (
+        result.status === "applied" &&
+        (result.relayState === "energized" || result.relayState === "deenergized")
+      ) {
+        this.#database
+          .prepare("UPDATE meters SET relay_state = ?, updated_at = ? WHERE id = ?")
+          .run(result.relayState, result.completedAt, existing.meter_id);
+      }
+      this.#insertAudit(
+        existing.meter_id,
+        existing.actor_id,
+        result.status === "applied"
+          ? "relay.command.simulink_applied"
+          : "relay.command.simulink_rejected",
+        result.completedAt,
+        {
+          commandId: result.commandId,
+          code: result.code,
+          outcome: result.status,
+          relayState: result.relayState,
+        },
+      );
+      this.#database.exec("COMMIT");
+      return true;
     } catch (error) {
       this.#database.exec("ROLLBACK");
       throw error;

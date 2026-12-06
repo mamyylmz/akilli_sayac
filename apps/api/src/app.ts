@@ -20,14 +20,15 @@ import {
 import type { MeterDatabase } from "./database.js";
 import { installHttpSecurity, requirePermission } from "./http-security.js";
 import { loadSimulinkImportPackage, SimulinkImportError } from "./simulink-import.js";
-import { LocalSimulatorAdapter, type SimulatorAdapter } from "./simulator-adapter.js";
+import { FileRelaySimulatorAdapter, type SimulatorAdapter } from "./simulator-adapter.js";
 
 export interface BuildAppOptions {
   database: MeterDatabase;
   auth: LocalTokenAuth;
   allowedOrigins?: string[];
   expectedMeterId: string;
-  hmacKey?: Buffer;
+  hmacKey?: Buffer | undefined;
+  relayAckHmacKey?: Buffer | undefined;
   simulatorAdapter?: SimulatorAdapter;
   bodyLimit?: number;
   rateLimitMax?: number;
@@ -55,7 +56,11 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     bodyLimit: options.bodyLimit ?? 256 * 1024,
     trustProxy: false,
   });
-  const adapter = options.simulatorAdapter ?? new LocalSimulatorAdapter();
+  const adapter =
+    options.simulatorAdapter ??
+    new FileRelaySimulatorAdapter(
+      options.relayAckHmacKey !== undefined ? { ackHmacKey: options.relayAckHmacKey } : {},
+    );
   const importDirectory = options.importDirectory ?? join(process.cwd(), "fixtures", "imports");
   options.database.ensureMeter(options.expectedMeterId);
 
@@ -105,6 +110,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   app.get("/health", () => ({ status: "ok", service: "Akıllı Sayaç API" }));
 
   app.get("/api/v1/dashboard", { preHandler: requirePermission("meter:read") }, (request) => {
+    adapter.syncResponses?.(options.database);
     const query = z
       .object({
         runId: z
@@ -237,7 +243,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
           runId: result.runId,
           measurementCount: result.measurements,
           eventCount: result.events,
-          dataSource: "Simulink simulation",
+          dataSource: imported.metadata.kaynak,
           trustedPhysicalMeterData: false,
         });
       } catch (error) {
@@ -350,6 +356,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     { preHandler: requirePermission("meter:read") },
     (request, reply) => {
       const params = z.object({ commandId: z.string().uuid() }).parse(request.params);
+      adapter.syncCommand?.(params.commandId, options.database);
       const status = options.database.commandStatus(params.commandId);
       return status
         ? reply.code(200).send(status)

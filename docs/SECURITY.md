@@ -8,7 +8,7 @@
   karşılaştırılır. Token ve HMAC anahtarı loglanmaz.
 - Viewer yalnızca okur; Operator/Admin AMI ve röle işlemlerini sunucu tarafı izin kontrolüyle
   yapabilir. Kimliksiz/yetkisiz yanıtları 401/403 olarak ayrıdır.
-- Fastify body limiti 256 KiB, dosya limiti 256 KiB / 1000 kayıt ve IP başına rate limit vardır.
+- Fastify body limiti 256 KiB, dosya import limiti 4 MiB / 1440 satır ölçüm kaydı ve IP başına rate limit vardır.
 - Dış girdiler strict Zod şemalarından geçer; NaN/Infinity reddedilir.
 - Hata yanıtlarında stack trace veya dosya yolu döndürülmez.
 - SQLite sorguları parametrelidir; AMI ve komut kayıtları transaction kullanır.

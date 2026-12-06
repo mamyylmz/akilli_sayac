@@ -170,6 +170,7 @@ function PowerChart({ points }: { points: SeriesPoint[] }) {
 
 export function App() {
   const [token, setToken] = useState("");
+  const [connected, setConnected] = useState(false);
   const [runs, setRuns] = useState<SimulationRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState("");
   const [comparisonRunId, setComparisonRunId] = useState("");
@@ -177,17 +178,37 @@ export function App() {
   const [comparison, setComparison] = useState<DashboardResponse>();
   const [series, setSeries] = useState<SeriesPoint[]>([]);
   const [bucketMinutes, setBucketMinutes] = useState<15 | 60>(15);
+  const [metadataFileName, setMetadataFileName] = useState("");
+  const [importMessage, setImportMessage] = useState<string>();
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(false);
 
   const headers = { authorization: `Bearer ${token}` };
 
   async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-    const response = await fetch(`http://127.0.0.1:3000${url}`, {
-      ...init,
-      headers: { ...headers, ...(init?.headers ?? {}) },
-    });
-    if (!response.ok) throw new Error(`API isteği başarısız (${response.status})`);
+    let response: Response;
+    try {
+      response = await fetch(`http://127.0.0.1:3000${url}`, {
+        ...init,
+        headers: { ...headers, ...(init?.headers ?? {}) },
+      });
+    } catch {
+      throw new Error(
+        "API sunucusuna (http://127.0.0.1:3000) bağlanılamadı. API'nin çalıştığını ve sayfanın http://127.0.0.1:5173 üzerinden açıldığını doğrulayın.",
+      );
+    }
+    if (!response.ok) {
+      let detail = "";
+      try {
+        const body = (await response.json()) as { error?: string; message?: string };
+        if (body.error || body.message) {
+          detail = `: ${[body.error, body.message].filter(Boolean).join(" — ")}`;
+        }
+      } catch {
+        // Ignore non-JSON error bodies
+      }
+      throw new Error(`API isteği başarısız (${response.status}${detail})`);
+    }
     return (await response.json()) as T;
   }
 
@@ -203,18 +224,64 @@ export function App() {
     setSeries(timeline.measurements);
   }
 
+  async function refreshRuns(preferredRunId?: string) {
+    const response = await requestJson<{ runs: SimulationRun[] }>("/api/v1/simulation-runs");
+    setRuns(response.runs);
+    setConnected(true);
+    const target =
+      (preferredRunId ? response.runs.find((run) => run.run_id === preferredRunId) : undefined) ??
+      response.runs.find((run) => run.active === 1) ??
+      response.runs[0];
+    if (target) {
+      await loadRun(target.run_id);
+    } else {
+      setSelectedRunId("");
+      setComparisonRunId("");
+      setComparison(undefined);
+      setSeries([]);
+      setDashboard(await requestJson<DashboardResponse>("/api/v1/dashboard"));
+    }
+  }
+
   async function connect(event: FormEvent) {
     event.preventDefault();
     setLoading(true);
     setError(undefined);
+    setImportMessage(undefined);
     try {
-      const response = await requestJson<{ runs: SimulationRun[] }>("/api/v1/simulation-runs");
-      setRuns(response.runs);
-      const active = response.runs.find((run) => run.active === 1) ?? response.runs[0];
-      if (active) await loadRun(active.run_id);
-      else setDashboard(await requestJson<DashboardResponse>("/api/v1/dashboard"));
+      await refreshRuns();
     } catch (caught) {
+      setConnected(false);
       setError(caught instanceof Error ? caught.message : "Beklenmeyen hata");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function importPackage(event: FormEvent) {
+    event.preventDefault();
+    const fileName = metadataFileName.trim();
+    if (!fileName) return;
+    setLoading(true);
+    setError(undefined);
+    setImportMessage(undefined);
+    try {
+      const result = await requestJson<{
+        runId: string;
+        measurementCount: number;
+        eventCount: number;
+      }>("/api/v1/ami/import-file", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ metadataFileName: fileName }),
+      });
+      setImportMessage(
+        `İçe aktarıldı: ${result.runId} (${result.measurementCount} ölçüm, ${result.eventCount} olay).`,
+      );
+      setMetadataFileName("");
+      await refreshRuns(result.runId);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Paket içe aktarılamadı");
     } finally {
       setLoading(false);
     }
@@ -254,19 +321,36 @@ export function App() {
   const measurement = dashboard?.measurement;
   const energy = dashboard?.energy;
   const meter = dashboard?.meter;
-  const run = dashboard?.run;
-  let relayState = meter?.relay_state;
-  if (run) {
-    const relayClosed = measurement?.relay_closed;
-    relayState =
-      relayClosed === undefined ? undefined : relayClosed === 1 ? "energized" : "deenergized";
-  }
   const tariff = dashboard?.billing?.tariff;
   const bill = dashboard?.billing?.bill;
   const energyTotal = energy?.total_kwh ?? energy?.total_active_kwh;
   const costDifference =
     bill?.totalMicrolira !== undefined && comparison?.billing?.bill?.totalMicrolira !== undefined
       ? bill.totalMicrolira - comparison.billing.bill.totalMicrolira
+      : undefined;
+
+  const currentRun = dashboard?.run;
+  const isSyntheticRun =
+    currentRun?.source?.toLowerCase().includes("sentetik") || Boolean(currentRun?.is_fixture);
+  const provenanceLabel = currentRun
+    ? isSyntheticRun
+      ? "Sentetik / Sözleşme 1.0 Uyumluluk Verisi"
+      : currentRun.trusted_source
+        ? "Doğrulanmış Model Çıktısı"
+        : "Model Simülasyon Verisi"
+    : "Sentetik Uyumluluk Verisi";
+
+  const provenanceNotice = currentRun
+    ? isSyntheticRun
+      ? `Kaynak: ${currentRun.source}. Bu veri deterministik Sözleşme 1.0 sentetik uyumluluk motorundan gelir; canlı MATLAB/Simulink çalışma zamanı veya fiziksel sayaç verisi değildir.`
+      : `Kaynak: ${currentRun.source}. SHA-256 dosya bütünlüğünü doğrular; fiziksel sayaç kimliğini doğrulamaz.`
+    : "Bu ekran yerel simülasyon ve test verilerini görüntüler; fiziksel sayaç verisi değildir.";
+
+  const runRelayState =
+    currentRun && measurement?.relay_closed !== undefined
+      ? measurement.relay_closed === 1
+        ? "energized"
+        : "deenergized"
       : undefined;
 
   return (
@@ -276,13 +360,11 @@ export function App() {
           <p className="eyebrow">Yerel HAN ekranı</p>
           <h1>Akıllı Sayaç</h1>
         </div>
-        <strong className="data-label">Simülasyon verisi</strong>
+        <strong className="data-label">{provenanceLabel}</strong>
       </header>
 
       <section className="notice" aria-label="Veri güvenilirliği">
-        <strong>Kaynak sınırı:</strong>{" "}
-        {run?.source ?? "Bu veriler Simulink simülasyonundan gelir."} SHA-256 dosya bütünlüğünü
-        doğrular, fiziksel sayaç kimliğini doğrulamaz.
+        <strong>Kaynak sınırı:</strong> {provenanceNotice}
       </section>
 
       <form onSubmit={(event) => void connect(event)} className="connection-form">
@@ -302,6 +384,36 @@ export function App() {
       {error ? (
         <p role="alert" className="error">
           {error}
+        </p>
+      ) : null}
+      {connected && runs.length === 0 ? (
+        <section className="notice" aria-label="Veri bekleniyor">
+          <strong>Henüz içe aktarılmış çalıştırma yok:</strong> Veritabanında Sözleşme 1.0
+          çalıştırması bulunamadı. Ölçüm/olay/meta dosyalarını <code>imports/</code> klasörüne
+          kopyalayıp aşağıdan veya <code>POST /api/v1/ami/import-file</code> ile içe aktarın.
+        </section>
+      ) : null}
+      {connected ? (
+        <form onSubmit={(event) => void importPackage(event)} className="connection-form">
+          <label htmlFor="import-meta-file">
+            Sözleşme 1.0 paketi içe aktar (<code>AKILLI_SAYAC_IMPORT_DIR</code> içindeki meta JSON)
+          </label>
+          <input
+            id="import-meta-file"
+            type="text"
+            placeholder="ornek_asiri_guc_meta_TEST.json"
+            value={metadataFileName}
+            onChange={(event) => setMetadataFileName(event.target.value)}
+            required
+          />
+          <button type="submit" disabled={loading}>
+            {loading ? "Aktarılıyor…" : "Paketi içe aktar"}
+          </button>
+        </form>
+      ) : null}
+      {importMessage ? (
+        <p className="notice" role="status">
+          {importMessage}
         </p>
       ) : null}
 
@@ -378,17 +490,30 @@ export function App() {
             }
           />
           <Metric label="Şebeke" value={meter?.grid_state} />
-          <Metric label="Röle" value={relayState} />
-          {run ? (
+          <Metric
+            label="Röle"
+            value={meter?.relay_state}
+            note="CSV içe aktarımı röle komutu göndermez"
+          />
+          {currentRun ? (
             <Metric
-              label="Röle komutu"
-              value={measurement?.relay_command}
-              note="1: enerji ver, 0: kes"
+              label="Çalıştırma rölesi"
+              value={runRelayState}
+              note={
+                measurement?.relay_command !== undefined
+                  ? `Komut: ${measurement.relay_command} (1: enerji ver, 0: kes)`
+                  : undefined
+              }
             />
           ) : null}
           <Metric
             label="Aşırı güç alarmı"
             value={meter ? (meter.overload_active ? "Aktif" : "Yok") : undefined}
+          />
+          <Metric
+            label="Veri Kökeni"
+            value={currentRun ? (isSyntheticRun ? "Sentetik Uyumluluk" : "Model Simülasyonu") : "—"}
+            note={currentRun?.source}
           />
         </div>
       </section>

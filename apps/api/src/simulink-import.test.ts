@@ -1,16 +1,18 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { LocalTokenAuth } from "@akilli-sayac/security";
 import { buildApp } from "./app.js";
+import { loadConfig, resolveWorkspaceRoot } from "./config.js";
 import { MeterDatabase } from "./database.js";
 import {
   EVENT_COLUMNS,
   loadSimulinkImportPackage,
   MEASUREMENT_COLUMNS,
 } from "./simulink-import.js";
+import { FileRelaySimulatorAdapter } from "./simulator-adapter.js";
 
 const directories: string[] = [];
 
@@ -190,5 +192,156 @@ describe("Simulink contract 1.0 importer", () => {
     expect(replay.statusCode).toBe(409);
     await app.close();
     database.close();
+  });
+
+  it("imports committed MATLAB R2026b Contract 1.0 fixtures and verifies dashboard, measurements, and duplicate run_id rejection", async () => {
+    const workspaceRoot = resolveWorkspaceRoot();
+    const fixtureDir = resolve(workspaceRoot, "simulink/ornek_veri");
+    const importDir = mkdtempSync(join(tmpdir(), "akilli-sayac-real-fixture-"));
+    directories.push(importDir);
+
+    for (const file of [
+      "ornek_asiri_guc_meta_TEST.json",
+      "ornek_asiri_guc_olcum_TEST.csv",
+      "ornek_asiri_guc_olaylar_TEST.csv",
+      "ornek_kesinti_meta_TEST.json",
+      "ornek_kesinti_olcum_TEST.csv",
+      "ornek_kesinti_olaylar_TEST.csv",
+    ]) {
+      copyFileSync(join(fixtureDir, file), join(importDir, file));
+    }
+
+    const database = new MeterDatabase(":memory:");
+    const operatorToken = "operator-real-fixture-01";
+    const auth = new LocalTokenAuth([
+      { actorId: "operator-1", role: "operator", token: operatorToken },
+    ]);
+    const app = buildApp({
+      database,
+      auth,
+      expectedMeterId: "SIM-0001",
+      importDirectory: importDir,
+    });
+    const headers = { authorization: `Bearer ${operatorToken}` };
+
+    const importRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/ami/import-file",
+      headers,
+      payload: { metadataFileName: "ornek_asiri_guc_meta_TEST.json" },
+    });
+    expect(importRes.statusCode).toBe(201);
+    const importBody = importRes.json<{
+      imported: boolean;
+      runId: string;
+      measurementCount: number;
+      eventCount: number;
+      dataSource: string;
+      trustedPhysicalMeterData: boolean;
+    }>();
+    expect(importBody).toMatchObject({
+      imported: true,
+      runId: "SIM-0001-20261122T183044-E5E0ACFB",
+      measurementCount: 36,
+      eventCount: 6,
+      trustedPhysicalMeterData: false,
+    });
+    expect(importBody.dataSource).toContain("Simulink simülasyonu");
+
+    // Second fixture from the same simulation run_id must be rejected cleanly with 409
+    const dupRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/ami/import-file",
+      headers,
+      payload: { metadataFileName: "ornek_kesinti_meta_TEST.json" },
+    });
+    expect(dupRes.statusCode).toBe(409);
+
+    const runsRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/simulation-runs",
+      headers,
+    });
+    expect(runsRes.statusCode).toBe(200);
+    expect(runsRes.json<{ runs: Array<{ run_id: string; is_fixture: number }> }>().runs).toEqual([
+      expect.objectContaining({
+        run_id: "SIM-0001-20261122T183044-E5E0ACFB",
+        is_fixture: 1,
+      }),
+    ]);
+
+    const dashRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/dashboard?runId=${importBody.runId}`,
+      headers,
+    });
+    expect(dashRes.statusCode).toBe(200);
+    const dash = dashRes.json<{
+      dataStatus: string;
+      trustedPhysicalMeterData: boolean;
+      run: { run_id: string; is_fixture: number; trusted_source: number };
+      measurement: { voltage_rms_v: number; relay_closed: number; relay_command: number };
+      events: Array<{ event_code: number }>;
+    }>();
+    expect(dash.dataStatus).toBe("Simulated");
+    expect(dash.trustedPhysicalMeterData).toBe(false);
+    expect(dash.run).toMatchObject({
+      run_id: importBody.runId,
+      is_fixture: 1,
+      trusted_source: 0,
+    });
+    expect(dash.measurement.voltage_rms_v).toBeGreaterThan(200);
+    expect(dash.events).toHaveLength(6);
+
+    const series1m = await app.inject({
+      method: "GET",
+      url: `/api/v1/simulation-runs/${importBody.runId}/measurements?bucketMinutes=1`,
+      headers,
+    });
+    expect(series1m.statusCode).toBe(200);
+    expect(series1m.json<{ measurements: unknown[] }>().measurements).toHaveLength(36);
+
+    const series15m = await app.inject({
+      method: "GET",
+      url: `/api/v1/simulation-runs/${importBody.runId}/measurements?bucketMinutes=15`,
+      headers,
+    });
+    expect(series15m.statusCode).toBe(200);
+    expect(
+      series15m.json<{ measurements: unknown[] }>().measurements.length,
+    ).toBeGreaterThanOrEqual(2);
+
+    await app.close();
+    database.close();
+  });
+
+  it("imports ornek_kesinti_meta_TEST.json cleanly and resolves workspace-root paths independent of cwd", () => {
+    const workspaceRoot = resolveWorkspaceRoot();
+    const pkg = loadSimulinkImportPackage(
+      resolve(workspaceRoot, "simulink/ornek_veri"),
+      "ornek_kesinti_meta_TEST.json",
+      "SIM-0001",
+    );
+    expect(pkg.fixture).toBe(true);
+    expect(pkg.measurements).toHaveLength(21);
+    expect(pkg.events).toHaveLength(4);
+    expect(pkg.measurements.some((row) => row.status === 4)).toBe(true);
+
+    // Workspace-root config & relay exchange directory resolve to repo root even when cwd is apps/api
+    const apiDistDir = resolve(workspaceRoot, "apps/api/dist");
+    expect(resolveWorkspaceRoot(apiDistDir)).toBe(workspaceRoot);
+    const cfg = loadConfig(
+      { AKILLI_SAYAC_DB_PATH: "./data/akilli-sayac.sqlite", AKILLI_SAYAC_IMPORT_DIR: "./imports" },
+      resolveWorkspaceRoot(apiDistDir),
+    );
+    expect(cfg.databasePath).toBe(resolve(workspaceRoot, "data/akilli-sayac.sqlite"));
+    expect(cfg.importDirectory).toBe(resolve(workspaceRoot, "imports"));
+    const adapter = new FileRelaySimulatorAdapter();
+    expect(adapter.exchangeDir).toBe(resolve(workspaceRoot, "simulink/role_komutlari"));
+
+    // Web index.html keeps strict production CSP without unsafe-inline
+    const webHtml = readFileSync(resolve(workspaceRoot, "apps/web/index.html"), "utf8");
+    expect(webHtml).toContain("script-src 'self'; style-src 'self'");
+    expect(webHtml).not.toContain("unsafe-inline");
   });
 });

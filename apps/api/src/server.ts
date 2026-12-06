@@ -1,14 +1,28 @@
-import { mkdirSync } from "node:fs";
-import { hmacKeyFromHex, localTokenAuthFromJson } from "@akilli-sayac/security";
+import { existsSync, mkdirSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  hmacKeyFromHex,
+  localTokenAuthFromJson,
+  relayAckHmacKeyFromHex,
+} from "@akilli-sayac/security";
 import { buildApp } from "./app.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, resolveWorkspaceRoot } from "./config.js";
 import { MeterDatabase } from "./database.js";
 
-const config = loadConfig();
+const workspaceRoot = resolveWorkspaceRoot();
+const envFilePath = resolve(workspaceRoot, ".env");
+if (existsSync(envFilePath)) {
+  process.loadEnvFile(envFilePath);
+}
+
+const config = loadConfig(process.env, workspaceRoot);
 mkdirSync(config.importDirectory, { recursive: true });
 const database = new MeterDatabase(config.databasePath);
 const auth = localTokenAuthFromJson(config.localTokensJson);
 const hmacKey = config.hmacKeyHex ? hmacKeyFromHex(config.hmacKeyHex) : undefined;
+const relayAckHmacKey = config.relayAckHmacKeyHex
+  ? relayAckHmacKeyFromHex(config.relayAckHmacKeyHex)
+  : undefined;
 const app = buildApp({
   database,
   auth,
@@ -16,6 +30,7 @@ const app = buildApp({
   expectedMeterId: config.meterId,
   importDirectory: config.importDirectory,
   ...(hmacKey ? { hmacKey } : {}),
+  ...(relayAckHmacKey ? { relayAckHmacKey } : {}),
   logger: true,
 });
 

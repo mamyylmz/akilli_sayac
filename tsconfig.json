@@ -4,5 +4,11 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["vitest.config.ts"]
+  "include": ["vitest.config.ts"],
+  "references": [
+    { "path": "./packages/contracts" },
+    { "path": "./packages/billing" },
+    { "path": "./packages/security" },
+    { "path": "./apps/api" }
+  ]
 }

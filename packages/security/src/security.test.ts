@@ -1,13 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import type { AmiEnvelope, ControlCommand, MeterStatus } from "@akilli-sayac/contracts";
+import type {
+  AmiEnvelope,
+  ControlCommand,
+  MeterStatus,
+  RelayAcknowledgementEnvelope,
+} from "@akilli-sayac/contracts";
 import {
   canonicalJson,
   evaluateControlCommand,
   LocalTokenAuth,
+  relayAckHmacKeyFromHex,
   ReplayGuard,
   signAmiEnvelope,
+  signRelayAcknowledgement,
   verifyAmiEnvelope,
+  verifyRelayAcknowledgement,
 } from "./index.js";
 
 const key = Buffer.alloc(32, 7);
@@ -131,5 +139,45 @@ describe("local authorization and relay safety", () => {
       overloadActive,
     };
     expect(evaluateControlCommand(command, status, undefined, now).code).toBe(code);
+  });
+});
+
+describe("relay acknowledgement authentication", () => {
+  const ackKey = Buffer.alloc(32, 9);
+
+  it("signs and verifies relay acknowledgement envelope", () => {
+    const env: RelayAcknowledgementEnvelope = {
+      schemaVersion: "1.0.0",
+      commandId: randomUUID(),
+      meterId: "SIM-0001",
+      actorId: "operator-1",
+      requestedRelayState: "deenergized",
+      resultingRelayState: "deenergized",
+      status: "applied",
+      code: "APPLIED",
+      acknowledgedAt: "2026-11-24T12:00:04+03:00",
+      expiresAt: "2026-11-24T12:01:00+03:00",
+      message: "Simulink model applied relay command",
+    };
+    const sig = signRelayAcknowledgement(env, ackKey);
+    expect(verifyRelayAcknowledgement(env, sig, ackKey)).toBe(true);
+
+    // Tampered payload
+    expect(
+      verifyRelayAcknowledgement({ ...env, resultingRelayState: "energized" }, sig, ackKey),
+    ).toBe(false);
+
+    // Wrong key
+    expect(verifyRelayAcknowledgement(env, sig, Buffer.alloc(32, 1))).toBe(false);
+
+    // Invalid signature string
+    expect(verifyRelayAcknowledgement(env, "invalid-base64", ackKey)).toBe(false);
+  });
+
+  it("parses 64-character hex key correctly", () => {
+    const hex = "ab".repeat(32);
+    const parsed = relayAckHmacKeyFromHex(hex);
+    expect(parsed.length).toBe(32);
+    expect(() => relayAckHmacKeyFromHex("too-short")).toThrow();
   });
 });

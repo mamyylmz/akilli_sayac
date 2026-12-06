@@ -27,3 +27,11 @@ testler/*_sonuclari.md
 testler/*_sonuclari.xlsx
 testler/olay_kayitlari.md
 testler/guc_kalitesi_olaylari.md
+
+# Röle komut protokolü çalışma dizini (komut, yanıt ve durum dosyaları)
+role_komutlari/komutlar/*.json
+!role_komutlari/komutlar/.gitkeep
+role_komutlari/yanitlar/*.json
+!role_komutlari/yanitlar/.gitkeep
+role_komutlari/*.txt
+role_komutlari/*.json

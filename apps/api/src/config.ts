@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { z } from "zod";
 
 const environmentSchema = z.object({
@@ -9,6 +10,7 @@ const environmentSchema = z.object({
   AKILLI_SAYAC_IMPORT_DIR: z.string().default("./imports"),
   AKILLI_SAYAC_METER_ID: z.string().default("SIM-0001"),
   AKILLI_SAYAC_AMI_HMAC_KEY_HEX: z.string().optional(),
+  AKILLI_SAYAC_RELAY_ACK_HMAC_KEY_HEX: z.string().optional(),
   AKILLI_SAYAC_LOCAL_TOKENS_JSON: z.string().optional(),
 });
 
@@ -20,10 +22,32 @@ export interface AppConfig {
   importDirectory: string;
   meterId: string;
   hmacKeyHex: string | undefined;
+  relayAckHmacKeyHex: string | undefined;
   localTokensJson: string | undefined;
 }
 
-export function loadConfig(environment: NodeJS.ProcessEnv = process.env): AppConfig {
+/**
+ * Walks up from startDirectory to locate the monorepo root (pnpm-workspace.yaml),
+ * falling back to process.cwd() if no workspace marker is found.
+ */
+export function resolveWorkspaceRoot(startDirectory: string = import.meta.dirname): string {
+  let current = resolve(startDirectory);
+  while (true) {
+    if (existsSync(resolve(current, "pnpm-workspace.yaml"))) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return process.cwd();
+    }
+    current = parent;
+  }
+}
+
+export function loadConfig(
+  environment: NodeJS.ProcessEnv = process.env,
+  baseDirectory: string = environment === process.env ? resolveWorkspaceRoot() : process.cwd(),
+): AppConfig {
   const value = environmentSchema.parse(environment);
   return {
     host: value.AKILLI_SAYAC_HOST,
@@ -31,10 +55,11 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): AppCon
     allowedOrigins: value.AKILLI_SAYAC_WEB_ORIGINS.split(",")
       .map((origin) => origin.trim())
       .filter(Boolean),
-    databasePath: resolve(value.AKILLI_SAYAC_DB_PATH),
-    importDirectory: resolve(value.AKILLI_SAYAC_IMPORT_DIR),
+    databasePath: resolve(baseDirectory, value.AKILLI_SAYAC_DB_PATH),
+    importDirectory: resolve(baseDirectory, value.AKILLI_SAYAC_IMPORT_DIR),
     meterId: value.AKILLI_SAYAC_METER_ID,
     hmacKeyHex: value.AKILLI_SAYAC_AMI_HMAC_KEY_HEX,
+    relayAckHmacKeyHex: value.AKILLI_SAYAC_RELAY_ACK_HMAC_KEY_HEX,
     localTokensJson: value.AKILLI_SAYAC_LOCAL_TOKENS_JSON,
   };
 }

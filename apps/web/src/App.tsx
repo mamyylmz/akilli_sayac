@@ -1,12 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import {
-  buildScenarioOptions,
   formatApiErrorMessage,
   formatCalendarDay,
   formatRunPrimaryTime,
   formatRunTimestamp,
   paginateEvents,
-  resolveSelectedScenarioRunId,
   type PageSize,
   type SimulationEventItem,
   type SimulationRun,
@@ -78,12 +76,6 @@ interface SeriesPoint {
   battery_power_w: number | null;
   state_of_charge: number | null;
   overload_warning: number;
-}
-
-interface ActiveRunData {
-  runId: string;
-  dashboard: DashboardResponse;
-  series: SeriesPoint[];
 }
 
 function formatNumber(value: number | undefined | null, digits = 2): string | undefined {
@@ -172,7 +164,7 @@ function PowerChart({
   if (usable.length < 2) {
     return (
       <div className="empty-inline">
-        Bu senaryoda grafik çizimi için yeterli geçerli ölçüm aralığı bulunmuyor.
+        Grafik çizimi için yeterli geçerli ölçüm aralığı bulunmuyor.
       </div>
     );
   }
@@ -328,10 +320,6 @@ class ApiClientError extends Error {
   }
 }
 
-function isAbortError(caught: unknown): boolean {
-  return caught instanceof DOMException && caught.name === "AbortError";
-}
-
 export function App() {
   const [token, setToken] = useState("");
   const [tokenDraft, setTokenDraft] = useState("");
@@ -341,7 +329,8 @@ export function App() {
 
   const [runs, setRuns] = useState<SimulationRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState("");
-  const [activeRunData, setActiveRunData] = useState<ActiveRunData>();
+  const [dashboard, setDashboard] = useState<DashboardResponse>();
+  const [series, setSeries] = useState<SeriesPoint[]>([]);
   const [bucketMinutes, setBucketMinutes] = useState<15 | 60>(15);
   const [showBatteryOverlay, setShowBatteryOverlay] = useState(true);
 
@@ -349,24 +338,8 @@ export function App() {
   const [eventPageSize, setEventPageSize] = useState<PageSize>(10);
 
   const [loading, setLoading] = useState(false);
-  const [loadingRun, setLoadingRun] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string>();
   const [error, setError] = useState<string>();
-
-  const activeRunAbortRef = useRef<AbortController | null>(null);
-  const loadSequenceRef = useRef(0);
-
-  useEffect(() => {
-    return () => {
-      activeRunAbortRef.current?.abort();
-    };
-  }, []);
-
-  const scenarioOptions = useMemo(() => buildScenarioOptions(runs), [runs]);
-  const selectedScenarioOption = useMemo(
-    () => scenarioOptions.find((option) => option.runId === selectedRunId),
-    [scenarioOptions, selectedRunId],
-  );
 
   async function requestJson<T>(url: string, bearerToken: string, init?: RequestInit): Promise<T> {
     let response: Response;
@@ -378,8 +351,7 @@ export function App() {
           ...(init?.headers ?? {}),
         },
       });
-    } catch (caught) {
-      if (isAbortError(caught)) throw caught;
+    } catch {
       throw new ApiClientError(
         0,
         "NETWORK_ERROR",
@@ -405,67 +377,24 @@ export function App() {
     return (await response.json()) as T;
   }
 
-  async function loadScenarioRun(
-    runId: string,
-    bearerToken = token,
-    resolution: 15 | 60 = bucketMinutes,
-    persistSelection = false,
-  ) {
-    activeRunAbortRef.current?.abort();
-    const controller = new AbortController();
-    activeRunAbortRef.current = controller;
-    const seq = ++loadSequenceRef.current;
-
+  async function loadRun(runId: string, bearerToken = token, resolution: 15 | 60 = bucketMinutes) {
+    const [snapshot, timeline] = await Promise.all([
+      requestJson<DashboardResponse>(
+        `/api/v1/dashboard?runId=${encodeURIComponent(runId)}`,
+        bearerToken,
+      ),
+      requestJson<{ measurements: SeriesPoint[] }>(
+        `/api/v1/simulation-runs/${encodeURIComponent(runId)}/measurements?bucketMinutes=${resolution}`,
+        bearerToken,
+      ),
+    ]);
     setSelectedRunId(runId);
     setEventPage(1);
-    setLoadingRun(true);
-    setError(undefined);
-
-    try {
-      const [snapshot, timeline] = await Promise.all([
-        requestJson<DashboardResponse>(
-          `/api/v1/dashboard?runId=${encodeURIComponent(runId)}`,
-          bearerToken,
-          { signal: controller.signal },
-        ),
-        requestJson<{ measurements: SeriesPoint[] }>(
-          `/api/v1/simulation-runs/${encodeURIComponent(runId)}/measurements?bucketMinutes=${resolution}`,
-          bearerToken,
-          { signal: controller.signal },
-        ),
-        persistSelection
-          ? requestJson(
-              `/api/v1/simulation-runs/${encodeURIComponent(runId)}/select`,
-              bearerToken,
-              { method: "POST", signal: controller.signal },
-            )
-          : Promise.resolve(undefined),
-      ]);
-      if (controller.signal.aborted || seq !== loadSequenceRef.current) return;
-
-      setActiveRunData({
-        runId,
-        dashboard: snapshot,
-        series: timeline.measurements,
-      });
-      if (persistSelection) {
-        setRuns((previous) =>
-          previous.map((item) => ({ ...item, active: item.run_id === runId ? 1 : 0 })),
-        );
-      }
-      setLoadingRun(false);
-    } catch (caught) {
-      if (isAbortError(caught) || controller.signal.aborted || seq !== loadSequenceRef.current) {
-        return;
-      }
-      // Never retain stale data from another scenario under a failed selection
-      setActiveRunData(undefined);
-      setLoadingRun(false);
-      setError(caught instanceof Error ? caught.message : "Senaryo verileri yüklenemedi.");
-    }
+    setDashboard(snapshot);
+    setSeries(timeline.measurements);
   }
 
-  async function refreshWorkspace(bearerToken = token, preferredRunId?: string) {
+  async function refreshWorkspace(bearerToken = token) {
     const [sessionInfo, runsResponse] = await Promise.all([
       requestJson<SessionInfo>("/api/v1/session", bearerToken),
       requestJson<{ runs: SimulationRun[] }>("/api/v1/simulation-runs", bearerToken),
@@ -474,16 +403,14 @@ export function App() {
     setRuns(runsResponse.runs);
     setConnected(true);
 
-    const options = buildScenarioOptions(runsResponse.runs);
-    const targetRunId = resolveSelectedScenarioRunId(options, preferredRunId);
-    if (targetRunId) {
-      await loadScenarioRun(targetRunId, bearerToken, bucketMinutes, false);
+    const target = runsResponse.runs.find((run) => run.active === 1) ?? runsResponse.runs[0];
+    if (target) {
+      await loadRun(target.run_id, bearerToken, bucketMinutes);
     } else {
-      activeRunAbortRef.current?.abort();
-      loadSequenceRef.current += 1;
       setSelectedRunId("");
-      setActiveRunData(undefined);
+      setSeries([]);
       setEventPage(1);
+      setDashboard(await requestJson<DashboardResponse>("/api/v1/dashboard", bearerToken));
     }
   }
 
@@ -495,7 +422,7 @@ export function App() {
     setError(undefined);
     setStatusMessage(undefined);
     try {
-      await refreshWorkspace(candidate, selectedRunId || undefined);
+      await refreshWorkspace(candidate);
       setToken(candidate);
       setTokenDraft("");
       setShowTokenEditor(false);
@@ -510,8 +437,6 @@ export function App() {
   }
 
   function handleDisconnect() {
-    activeRunAbortRef.current?.abort();
-    loadSequenceRef.current += 1;
     setToken("");
     setTokenDraft("");
     setConnected(false);
@@ -519,9 +444,9 @@ export function App() {
     setSession(undefined);
     setRuns([]);
     setSelectedRunId("");
-    setActiveRunData(undefined);
+    setDashboard(undefined);
+    setSeries([]);
     setEventPage(1);
-    setLoadingRun(false);
     setError(undefined);
     setStatusMessage("Oturum sonlandırıldı ve yerel belirteç bellekten temizlendi.");
   }
@@ -532,8 +457,8 @@ export function App() {
     setError(undefined);
     setStatusMessage(undefined);
     try {
-      await refreshWorkspace(token, selectedRunId || undefined);
-      setStatusMessage("Senaryo verileri güncellendi.");
+      await refreshWorkspace(token);
+      setStatusMessage("Simülasyon verileri güncellendi.");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Veriler yenilenemedi.");
     } finally {
@@ -541,11 +466,7 @@ export function App() {
     }
   }
 
-  const isActiveDataSynced = Boolean(activeRunData && activeRunData.runId === selectedRunId);
-  const currentDashboard = isActiveDataSynced ? activeRunData?.dashboard : undefined;
-  const currentSeries = isActiveDataSynced ? (activeRunData?.series ?? []) : [];
-
-  const currentRun = currentDashboard?.run;
+  const currentRun = dashboard?.run;
   const activeRunMeta = useMemo(
     () =>
       (selectedRunId ? runs.find((run) => run.run_id === selectedRunId) : undefined) ?? currentRun,
@@ -557,15 +478,15 @@ export function App() {
   );
 
   const pagedEvents = useMemo(
-    () => paginateEvents(currentDashboard?.events ?? [], eventPage, eventPageSize),
-    [currentDashboard?.events, eventPage, eventPageSize],
+    () => paginateEvents(dashboard?.events ?? [], eventPage, eventPageSize),
+    [dashboard?.events, eventPage, eventPageSize],
   );
 
-  const measurement = currentDashboard?.measurement;
-  const energy = currentDashboard?.energy;
-  const meter = currentDashboard?.meter;
-  const tariff = currentDashboard?.billing?.tariff;
-  const bill = currentDashboard?.billing?.bill;
+  const measurement = dashboard?.measurement;
+  const energy = dashboard?.energy;
+  const meter = dashboard?.meter;
+  const tariff = dashboard?.billing?.tariff;
+  const bill = dashboard?.billing?.bill;
   const energyTotal = energy?.total_kwh ?? energy?.total_active_kwh;
 
   const lastMeasurementFormatted = useMemo(() => {
@@ -596,17 +517,11 @@ export function App() {
       : error
         ? "error"
         : "disconnected"
-    : scenarioOptions.length === 0
-      ? loading
-        ? "loading"
-        : "empty"
-      : loadingRun && !isActiveDataSynced
-        ? "loading"
-        : isActiveDataSynced
-          ? "loaded"
-          : error
-            ? "error"
-            : "loading";
+    : loading && !currentRun && runs.length === 0
+      ? "loading"
+      : runs.length === 0 || !activeRunMeta
+        ? "empty"
+        : "loaded";
 
   return (
     <div className="app-shell">
@@ -624,18 +539,12 @@ export function App() {
         <div className="connection-bar" aria-label="API bağlantı durumu">
           <span
             className={`status-pill ${
-              loading || loadingRun
-                ? "loading"
-                : connected
-                  ? "connected"
-                  : error
-                    ? "error"
-                    : "disconnected"
+              loading ? "loading" : connected ? "connected" : error ? "error" : "disconnected"
             }`}
           >
             <span className="status-dot" aria-hidden="true" />
-            {loading || loadingRun
-              ? "Yükleniyor…"
+            {loading
+              ? "Bağlanıyor…"
               : connected
                 ? `Bağlı${session ? ` · ${session.role}` : ""}`
                 : error
@@ -686,7 +595,7 @@ export function App() {
               <p>
                 {connected
                   ? "Oturumu farklı bir belirteçle güncellemek için geçerli token değerini girin. Mevcut belirteç ekranda gösterilmez."
-                  : "Kayıtlı test senaryolarını ve sayaç ölçümlerini görüntülemek için .env dosyasındaki yerel erişim belirtecini girin."}
+                  : "Kayıtlı simülasyon verilerini ve sayaç ölçümlerini görüntülemek için .env dosyasındaki yerel erişim belirtecini girin."}
               </p>
             </div>
             <form onSubmit={(event) => void handleConnect(event)} className="token-form">
@@ -729,88 +638,25 @@ export function App() {
           <section className="card state-card" aria-label="Bağlantı bekleniyor">
             <h2>HAN ekranı bağlantı bekliyor</h2>
             <p>
-              Sayaç ölçümleri ve test senaryosu sonuçları yalnızca kimlik doğrulaması yapılmış yerel
-              oturumda yüklenir. Yukarıdaki alana yerel erişim belirtecinizi girerek
+              Sayaç ölçümleri ve simülasyon çalıştırmaları yalnızca kimlik doğrulaması yapılmış
+              yerel oturumda yüklenir. Yukarıdaki alana yerel erişim belirtecinizi girerek
               bağlanabilirsiniz.
             </p>
           </section>
         )}
 
-        {connected && scenarioOptions.length > 0 && (
-          <section className="card scenario-bar" aria-labelledby="scenario-selector-title">
-            <div className="scenario-bar-copy">
-              <span className="eyebrow-label">Test senaryosu</span>
-              <h2 id="scenario-selector-title">Görüntülenen senaryoyu seçin</h2>
-              {selectedScenarioOption ? (
-                <p className="scenario-source-note">
-                  Veri kaynağı: <strong>{selectedScenarioOption.sourceLabel}</strong>
-                </p>
-              ) : null}
-            </div>
-
-            <div className="scenario-control-area">
-              {scenarioOptions.length === 2 ? (
-                <div className="segmented-control" role="tablist" aria-label="Test senaryosu">
-                  {scenarioOptions.map((option) => {
-                    const active = option.runId === selectedRunId;
-                    return (
-                      <button
-                        key={option.runId}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        className={active ? "segment-btn active" : "segment-btn"}
-                        onClick={() =>
-                          void loadScenarioRun(option.runId, token, bucketMinutes, true)
-                        }
-                      >
-                        {option.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : scenarioOptions.length > 2 ? (
-                <label className="scenario-select-label">
-                  Test senaryosu
-                  <select
-                    value={selectedRunId}
-                    onChange={(event) =>
-                      void loadScenarioRun(event.target.value, token, bucketMinutes, true)
-                    }
-                  >
-                    {scenarioOptions.map((option) => (
-                      <option key={option.runId} value={option.runId}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : (
-                <div className="single-scenario-info">
-                  <span className="status-chip brand">{scenarioOptions[0]?.label}</span>
-                  <span className="single-scenario-hint">
-                    Sistemde şu anda yalnızca 1 test senaryosu kayıtlı; ikinci senaryo verisi henüz
-                    yüklenmemiş.
-                  </span>
-                </div>
-              )}
-            </div>
-          </section>
-        )}
-
         {viewState === "loading" && (
           <section className="card state-card" aria-live="polite">
-            <p>Seçilen test senaryosunun ölçümleri ve olay kayıtları yükleniyor…</p>
+            <p>Simülasyon kayıtları ve sayaç ölçümleri API üzerinden yükleniyor…</p>
           </section>
         )}
 
         {connected && viewState === "empty" && (
           <section className="card state-card" aria-label="Simülasyon verisi bulunamadı">
-            <span className="status-chip warning">Veri yok (0 senaryo)</span>
-            <h2>Sistemde henüz yüklü test senaryosu bulunmuyor</h2>
+            <span className="status-chip warning">Veri yok (0 çalıştırma)</span>
+            <h2>Sistemde henüz yüklü simülasyon verisi bulunmuyor</h2>
             <p>
-              Yerel SQLite veritabanında görüntülenebilecek geçerli bir simülasyon çalıştırması
-              kayıtlı değil.
+              Yerel SQLite veritabanında görüntülenecek bir simülasyon çalıştırması kayıtlı değil.
             </p>
           </section>
         )}
@@ -819,11 +665,9 @@ export function App() {
           <>
             <section className="card run-overview" aria-labelledby="active-run-heading">
               <div className="run-overview-title">
-                <span className="eyebrow-label">Aktif Senaryo</span>
+                <span className="eyebrow-label">Aktif Simülasyon</span>
                 <h2 id="active-run-heading">
-                  {selectedScenarioOption?.label ??
-                    activeRunMeta.scenario_label ??
-                    "Seçili Test Senaryosu"}
+                  {activeRunMeta.scenario_label ?? "Aktif Simülasyon Çalıştırması"}
                 </h2>
               </div>
 
@@ -860,7 +704,7 @@ export function App() {
                 <div>
                   <h2 id="electric-title">Elektriksel ölçümler</h2>
                   <p className="section-subtitle">
-                    Seçilen senaryonun son dakika metrologi okumaları ve enerji toplamları
+                    Son dakika metrologi okumaları ve enerji toplamları
                   </p>
                 </div>
                 <span
@@ -947,7 +791,7 @@ export function App() {
                 <div>
                   <h2 id="consumption-title">Şebekeden net aktif güç ve tüketim profili</h2>
                   <p className="section-subtitle">
-                    Seçili senaryonun net şebeke gücü ve batarya güç eğrisi
+                    Gün içi net şebeke gücü ve isteğe bağlı batarya güç eğrisi
                   </p>
                 </div>
                 <div className="chart-controls">
@@ -966,9 +810,7 @@ export function App() {
                       onChange={(event) => {
                         const value = Number(event.target.value) as 15 | 60;
                         setBucketMinutes(value);
-                        if (selectedRunId) {
-                          void loadScenarioRun(selectedRunId, token, value, false);
-                        }
+                        if (selectedRunId) void loadRun(selectedRunId, token, value);
                       }}
                     >
                       <option value={15}>15 dakika</option>
@@ -978,8 +820,7 @@ export function App() {
                 </div>
               </div>
               <PowerChart
-                key={activeRunData?.runId ?? "empty"}
-                points={currentSeries}
+                points={series}
                 day={activeRunMeta.day}
                 showBatteryOverlay={showBatteryOverlay}
               />
@@ -1083,19 +924,14 @@ export function App() {
                       {tariff?.pricesMicroliraPerKWh?.distribution !== undefined
                         ? `${formatNumber(tariff.pricesMicroliraPerKWh.distribution / 1_000_000, 2)} TL/kWh`
                         : "—"}{" "}
-                      · İhracat: {currentDashboard?.billing?.excluded_net_export_wh ?? 0} Wh
+                      · İhracat: {dashboard?.billing?.excluded_net_export_wh ?? 0} Wh
                     </span>
                   </div>
                 </div>
               </section>
             </div>
 
-            <section
-              key={activeRunData?.runId ?? "events"}
-              id="events-section"
-              className="card"
-              aria-labelledby="events-title"
-            >
+            <section id="events-section" className="card" aria-labelledby="events-title">
               <div className="section-header-bar">
                 <div>
                   <h2 id="events-title">Şebeke olayları</h2>
@@ -1187,7 +1023,7 @@ export function App() {
                   </div>
                 </>
               ) : (
-                <div className="empty-inline">Bu senaryoda kayıtlı şebeke olayı bulunmuyor.</div>
+                <div className="empty-inline">Kayıtlı şebeke olayı bulunmuyor.</div>
               )}
             </section>
           </>

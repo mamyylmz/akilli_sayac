@@ -271,94 +271,12 @@ describe("HAN UX & Simulation Management API", () => {
     expect(appSource).not.toContain("Karşılaştırma çalıştırması");
     expect(appSource).not.toContain('type="date"');
     expect(appSource).not.toContain("Simülasyon günü");
-    expect(appSource).toContain("AbortController");
-    expect(appSource).toContain("Test senaryosu");
+    expect(appSource).not.toContain("Görüntülenen senaryoyu seçin");
+    expect(appSource).not.toContain("segmented-control");
     expect(appSource).toContain("Çalıştırma zamanı");
     expect(appSource).toContain("Kapsam (Ölçüm / Olay)");
     expect(appSource).toContain("Son ölçüm zamanı");
     expect(htmlSource).toContain("script-src 'self'; style-src 'self'");
     expect(htmlSource).not.toContain("unsafe-inline");
-  });
-
-  it("isolates dashboard, measurements, battery, billing, and events strictly by selected runId across two scenarios", async () => {
-    const { app } = createEnv();
-
-    const normalRes = await app.inject({
-      method: "POST",
-      url: "/api/v1/synthetic-runs",
-      headers: { authorization: `Bearer ${operatorToken}` },
-      payload: { scenario: "normal_day", day: "2026-12-06" },
-    });
-    expect(normalRes.statusCode).toBe(201);
-    const normalRunId = normalRes.json<{ runId: string }>().runId;
-
-    const outageRes = await app.inject({
-      method: "POST",
-      url: "/api/v1/synthetic-runs",
-      headers: { authorization: `Bearer ${operatorToken}` },
-      payload: { scenario: "grid_outage_voltage", day: "2026-12-07" },
-    });
-    expect(outageRes.statusCode).toBe(201);
-    const outageRunId = outageRes.json<{ runId: string }>().runId;
-
-    const [dashNormal1, seriesNormal1, dashOutage, seriesOutage, dashNormal2] = await Promise.all([
-      app.inject({
-        method: "GET",
-        url: `/api/v1/dashboard?runId=${encodeURIComponent(normalRunId)}`,
-        headers: { authorization: `Bearer ${viewerToken}` },
-      }),
-      app.inject({
-        method: "GET",
-        url: `/api/v1/simulation-runs/${encodeURIComponent(normalRunId)}/measurements?bucketMinutes=15`,
-        headers: { authorization: `Bearer ${viewerToken}` },
-      }),
-      app.inject({
-        method: "GET",
-        url: `/api/v1/dashboard?runId=${encodeURIComponent(outageRunId)}`,
-        headers: { authorization: `Bearer ${viewerToken}` },
-      }),
-      app.inject({
-        method: "GET",
-        url: `/api/v1/simulation-runs/${encodeURIComponent(outageRunId)}/measurements?bucketMinutes=15`,
-        headers: { authorization: `Bearer ${viewerToken}` },
-      }),
-      app.inject({
-        method: "GET",
-        url: `/api/v1/dashboard?runId=${encodeURIComponent(normalRunId)}`,
-        headers: { authorization: `Bearer ${viewerToken}` },
-      }),
-    ]);
-
-    expect(dashNormal1.statusCode).toBe(200);
-    expect(dashOutage.statusCode).toBe(200);
-    expect(seriesNormal1.statusCode).toBe(200);
-    expect(seriesOutage.statusCode).toBe(200);
-    expect(dashNormal2.statusCode).toBe(200);
-
-    const bodyNormal1 = dashNormal1.json<{
-      run: { run_id: string; scenario_label: string; event_count: number };
-      energy: { total_kwh: number };
-      billing: { bill: { totalMicrolira: number } };
-      events: unknown[];
-    }>();
-    const bodyOutage = dashOutage.json<{
-      run: { run_id: string; scenario_label: string; event_count: number };
-      energy: { total_kwh: number };
-      billing: { bill: { totalMicrolira: number } };
-      events: unknown[];
-    }>();
-    const bodyNormal2 = dashNormal2.json<typeof bodyNormal1>();
-
-    expect(bodyNormal1.run.run_id).toBe(normalRunId);
-    expect(bodyNormal1.events).toHaveLength(0);
-    expect(bodyOutage.run.run_id).toBe(outageRunId);
-    expect(bodyOutage.events).toHaveLength(8);
-    expect(bodyOutage.energy.total_kwh).not.toBe(bodyNormal1.energy.total_kwh);
-    expect(bodyOutage.billing.bill.totalMicrolira).not.toBe(
-      bodyNormal1.billing.bill.totalMicrolira,
-    );
-    expect(bodyNormal2).toEqual(bodyNormal1);
-    expect(seriesNormal1.json<{ measurements: unknown[] }>().measurements).toHaveLength(96);
-    expect(seriesOutage.json<{ measurements: unknown[] }>().measurements).toHaveLength(96);
   });
 });

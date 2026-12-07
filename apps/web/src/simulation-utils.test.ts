@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildRunOptionLabels,
-  classifyRunSource,
   formatApiErrorMessage,
   formatRunPrimaryTime,
   formatRunTimestamp,
@@ -31,64 +29,15 @@ function makeRun(overrides: Partial<SimulationRun> = {}): SimulationRun {
   };
 }
 
-describe("HAN simulation formatting, provenance, and pagination helpers", () => {
+describe("HAN simulation formatting and pagination helpers", () => {
   it("formats execution timestamp as GG.AA.YYYY SS:DD in +03:00 and never invents missing time", () => {
     expect(formatRunTimestamp("2026-12-06 19:30:45", "+03:00")).toBe("06.12.2026 19:30");
     expect(formatRunTimestamp("2026-12-06T16:30:00Z", "+03:00")).toBe("06.12.2026 19:30");
     expect(formatRunTimestamp(null, "+03:00")).toBeNull();
 
-    // Missing executed_at must fall back only to calendar day without inventing SS:DD or using imported_at
     const noTime = formatRunPrimaryTime(makeRun({ executed_at: null, day: "2026-11-22" }));
     expect(noTime.hasExactTime).toBe(false);
     expect(noTime.label).toBe("22.11.2026");
-  });
-
-  it("uses identical formatting across selectors and disambiguates same-minute runs", () => {
-    const first = makeRun({
-      run_id: "SIM-0001-20261206T193000-AAAA1111",
-      executed_at: "2026-12-06T19:30:10+03:00",
-    });
-    const second = makeRun({
-      run_id: "SIM-0001-20261206T193045-BBBB2222",
-      executed_at: "2026-12-06T19:30:45+03:00",
-    });
-    const labels = buildRunOptionLabels([first, second]);
-    const label1 = labels.get(first.run_id);
-    const label2 = labels.get(second.run_id);
-
-    expect(label1).toBeDefined();
-    expect(label2).toBeDefined();
-    expect(label1).toContain("06.12.2026 19:30");
-    expect(label2).toContain("06.12.2026 19:30");
-    expect(label1).not.toBe(label2);
-    expect(label1).toContain("#AAAA11");
-    expect(label2).toContain("#BBBB22");
-  });
-
-  it("never misclassifies MATLAB fixture as synthetic or synthetic run as MATLAB", () => {
-    const matlabFixture = classifyRunSource(
-      makeRun({
-        source: "Simulink simülasyonu (Akilli_Sayac.slx); gerçek sayaç verisi değildir",
-        source_kind: "matlab",
-        is_fixture: 1,
-        matlab_version: "26.2.0.3386108 (R2026b)",
-      }),
-    );
-    expect(matlabFixture.kind).toBe("matlab");
-    expect(matlabFixture.badgeLabel).toContain("MATLAB");
-    expect(matlabFixture.badgeLabel).not.toContain("Sentetik");
-
-    const syntheticRun = classifyRunSource(
-      makeRun({
-        source: "Deterministik sozlesme 1.0 sentetik uyumluluk ureticisi",
-        source_kind: "synthetic",
-        is_fixture: 0,
-        matlab_version: null,
-      }),
-    );
-    expect(syntheticRun.kind).toBe("synthetic");
-    expect(syntheticRun.badgeLabel).toContain("Sentetik");
-    expect(syntheticRun.badgeLabel).not.toContain("MATLAB");
   });
 
   it("paginates and sorts grid events deterministically from newest to oldest", () => {
@@ -134,7 +83,7 @@ describe("HAN simulation formatting, provenance, and pagination helpers", () => 
   it("formats clear Turkish error messages without exposing tokens", () => {
     const authErr = formatApiErrorMessage(401, "UNAUTHENTICATED");
     expect(authErr).toContain("belirteci geçersiz");
-    const dupErr = formatApiErrorMessage(409, "RUN_ALREADY_IMPORTED");
-    expect(dupErr).toContain("zaten içe aktarılmış");
+    const rateErr = formatApiErrorMessage(429, "RATE_LIMITED");
+    expect(rateErr).toContain("Çok fazla istek");
   });
 });

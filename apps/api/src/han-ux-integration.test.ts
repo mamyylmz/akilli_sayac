@@ -264,6 +264,14 @@ describe("HAN UX & Simulation Management API", () => {
     expect(appSource).not.toContain("sessionStorage");
     expect(appSource).not.toContain("dangerouslySetInnerHTML");
     expect(appSource).not.toMatch(/\bstyle=\{\{/);
+    expect(appSource).not.toContain("Geçmiş ve Kıyaslama");
+    expect(appSource).not.toContain("MATLAB çıktısı içe aktar");
+    expect(appSource).not.toContain("Teknik ayrıntılar");
+    expect(appSource).not.toContain("Gösterilen çalıştırma");
+    expect(appSource).not.toContain("Karşılaştırma çalıştırması");
+    expect(appSource).toContain("Çalıştırma zamanı");
+    expect(appSource).toContain("Kapsam (Ölçüm / Olay)");
+    expect(appSource).toContain("Son ölçüm zamanı");
     expect(htmlSource).toContain("script-src 'self'; style-src 'self'");
     expect(htmlSource).not.toContain("unsafe-inline");
   });

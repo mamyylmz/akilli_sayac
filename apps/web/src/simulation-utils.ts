@@ -16,9 +16,6 @@ export interface SimulationRun {
   matlab_version?: string | null;
   scenario_id?: string | null;
   scenario_label?: string | null;
-  metadata_filename?: string;
-  measurement_sha256?: string;
-  events_sha256?: string;
   active: number;
 }
 
@@ -37,14 +34,6 @@ export interface SimulationEventItem {
 }
 
 export type PageSize = 10 | 20 | 50;
-
-export interface SourceClassification {
-  kind: "matlab" | "synthetic" | "unknown";
-  badgeLabel: string;
-  shortTag: string;
-  description: string;
-  isFixture: boolean;
-}
 
 export function parseTimezoneOffsetMinutes(timezone?: string | null): number {
   if (!timezone) return 180; // Default Contract 1.0 +03:00
@@ -124,96 +113,6 @@ export function formatRunPrimaryTime(
   };
 }
 
-export function classifyRunSource(
-  run: Pick<
-    SimulationRun,
-    "source" | "source_kind" | "is_fixture" | "matlab_version" | "data_type"
-  >,
-): SourceClassification {
-  const isFixture = Boolean(run.is_fixture);
-  const sourceLower = (run.source ?? "").toLowerCase();
-  const isSynthetic =
-    run.source_kind === "synthetic" ||
-    (run.source_kind !== "matlab" && sourceLower.includes("sentetik"));
-  const isMatlab =
-    !isSynthetic &&
-    (run.source_kind === "matlab" ||
-      Boolean(run.matlab_version) ||
-      (run.source ?? "").includes("Simulink simülasyonu"));
-
-  if (isSynthetic) {
-    return {
-      kind: "synthetic",
-      badgeLabel: isFixture ? "Sentetik Test Verisi (Kesit)" : "Sentetik Test Verisi",
-      shortTag: isFixture ? "Sentetik Kesit" : "Sentetik",
-      description: `Kaynak: ${run.source}. Bu veri Node.js Sözleşme 1.0 sentetik uyumluluk motoru tarafından üretilmiştir; gerçek MATLAB/Simulink simülasyonu veya fiziksel sayaç verisi değildir.`,
-      isFixture,
-    };
-  }
-
-  if (isMatlab) {
-    const versionSuffix = run.matlab_version ? ` (${run.matlab_version})` : "";
-    return {
-      kind: "matlab",
-      badgeLabel: isFixture
-        ? "MATLAB / Simulink Exportu (Kısa Kesit)"
-        : "Gerçek MATLAB / Simulink Exportu",
-      shortTag: isFixture ? "MATLAB Kesit" : "MATLAB",
-      description: `Kaynak: ${run.source}${versionSuffix}. SHA-256 dosya bütünlüğü doğrulanmış Simulink exportudur; fiziksel sayaç verisi değildir.`,
-      isFixture,
-    };
-  }
-
-  return {
-    kind: "unknown",
-    badgeLabel: "Simülasyon Verisi",
-    shortTag: "Simülasyon",
-    description: `Kaynak: ${run.source || "Belirtilmemiş"}. Yerel simülasyon verisidir; fiziksel sayaç verisi değildir.`,
-    isFixture,
-  };
-}
-
-function shortRunSuffix(runId: string): string {
-  const parts = runId.split("-");
-  const tail = parts.at(-1);
-  return tail && tail.length >= 4 ? tail.slice(0, 6) : runId.slice(-6);
-}
-
-/**
- * Builds consistent, concise labels starting with `GG.AA.YYYY SS:DD` (when exact time exists)
- * for both the main run selector and comparison selector, disambiguating runs that share
- * the exact same minute.
- */
-export function buildRunOptionLabels(runs: SimulationRun[]): Map<string, string> {
-  const baseByRunId = new Map<string, string>();
-  const timeBucketCounts = new Map<string, number>();
-
-  for (const run of runs) {
-    const primary = formatRunPrimaryTime(run);
-    const key = primary.hasExactTime ? primary.label : `${primary.label} (saat yok)`;
-    baseByRunId.set(run.run_id, key);
-    timeBucketCounts.set(key, (timeBucketCounts.get(key) ?? 0) + 1);
-  }
-
-  const labels = new Map<string, string>();
-  const renderedCounts = new Map<string, number>();
-
-  for (const run of runs) {
-    const base = baseByRunId.get(run.run_id) ?? formatCalendarDay(run.day);
-    const sourceInfo = classifyRunSource(run);
-    const scenarioPart = run.scenario_label ? ` · ${run.scenario_label}` : "";
-    const hasCollision = (timeBucketCounts.get(base) ?? 0) > 1;
-    const candidate = hasCollision
-      ? `${base} · ${sourceInfo.shortTag}${scenarioPart} (#${shortRunSuffix(run.run_id)})`
-      : `${base} · ${sourceInfo.shortTag}${scenarioPart}`;
-    const seen = (renderedCounts.get(candidate) ?? 0) + 1;
-    renderedCounts.set(candidate, seen);
-    labels.set(run.run_id, seen > 1 ? `${candidate} [${seen}]` : candidate);
-  }
-
-  return labels;
-}
-
 export function sortEventsNewestFirst(events: SimulationEventItem[]): SimulationEventItem[] {
   return events
     .map((event, index) => ({ event, index }))
@@ -286,19 +185,16 @@ export function formatApiErrorMessage(status: number, code?: string, message?: s
     return "Yerel erişim belirteci geçersiz veya eksik. Lütfen .env dosyasındaki geçerli belirteci kontrol edin.";
   }
   if (status === 403 && code === "FORBIDDEN") {
-    return "Bu işlem için yetkiniz yok (salt okunur viewer belirteci ile içe aktarma veya yeni test oluşturulamaz).";
+    return "Bu işlem için yetkiniz yok (salt okunur viewer belirteci ile yeni test başlatılamaz).";
   }
   if (status === 403 && code === "ORIGIN_NOT_ALLOWED") {
     return "Sayfa kökeni API tarafından reddedildi. Uygulamayı http://127.0.0.1:5173 adresinden açtığınızdan emin olun.";
-  }
-  if (status === 409 && code === "RUN_ALREADY_IMPORTED") {
-    return "Bu simülasyon paketi zaten içe aktarılmış; mükerrer kayıt engellendi.";
   }
   if (status === 409 && code === "OPERATION_IN_PROGRESS") {
     return "Devam eden bir sentetik test işlemi zaten mevcut; lütfen tamamlanmasını bekleyin.";
   }
   if (status === 422) {
-    return `Paket doğrulaması başarısız (${code ?? "INVALID_PACKAGE"})${message ? `: ${message}` : ""}`;
+    return `Veri doğrulaması başarısız (${code ?? "INVALID_PACKAGE"})${message ? `: ${message}` : ""}`;
   }
   if (status === 429) {
     return "Çok fazla istek gönderildi. Lütfen kısa bir süre bekleyip tekrar deneyin.";

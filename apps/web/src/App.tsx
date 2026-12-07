@@ -1,9 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import {
-  buildRunOptionLabels,
-  classifyRunSource,
   formatApiErrorMessage,
-  formatCalendarDay,
   formatRunPrimaryTime,
   formatRunTimestamp,
   paginateEvents,
@@ -24,22 +21,6 @@ interface SyntheticScenarioOption {
   id: "demonstration" | "overload_protection" | "grid_outage_voltage" | "normal_day";
   label: string;
   description: string;
-}
-
-interface ImportFileEntry {
-  fileName: string;
-  readable: boolean;
-  runId: string | null;
-  day: string | null;
-  dataType: "model" | "test" | null;
-  isFixture: boolean;
-  measurementCount: number | null;
-  eventCount: number | null;
-  source: string;
-  sourceKind: "matlab" | "synthetic" | "unknown";
-  matlabVersion: string | null;
-  executedAt: string | null;
-  alreadyImported: boolean;
 }
 
 interface DashboardResponse {
@@ -349,9 +330,7 @@ export function App() {
 
   const [runs, setRuns] = useState<SimulationRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState("");
-  const [comparisonRunId, setComparisonRunId] = useState("");
   const [dashboard, setDashboard] = useState<DashboardResponse>();
-  const [comparison, setComparison] = useState<DashboardResponse>();
   const [series, setSeries] = useState<SeriesPoint[]>([]);
   const [bucketMinutes, setBucketMinutes] = useState<15 | 60>(15);
   const [showBatteryOverlay, setShowBatteryOverlay] = useState(true);
@@ -361,15 +340,11 @@ export function App() {
     useState<SyntheticScenarioOption["id"]>("demonstration");
   const [syntheticDay, setSyntheticDay] = useState<string>(todayInUtcPlus3);
 
-  const [importFiles, setImportFiles] = useState<ImportFileEntry[]>([]);
-  const [metadataFileName, setMetadataFileName] = useState("");
-  const [createTab, setCreateTab] = useState<"synthetic" | "matlab">("synthetic");
-
   const [eventPage, setEventPage] = useState(1);
   const [eventPageSize, setEventPageSize] = useState<PageSize>(10);
 
   const [loading, setLoading] = useState(false);
-  const [operationBusy, setOperationBusy] = useState<"synthetic" | "import" | null>(null);
+  const [creatingTest, setCreatingTest] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string>();
   const [error, setError] = useState<string>();
 
@@ -435,32 +410,16 @@ export function App() {
     setRuns(runsResponse.runs);
     setConnected(true);
 
-    const sideFetches: Array<Promise<void>> = [
-      requestJson<{ scenarios: SyntheticScenarioOption[] }>(
-        "/api/v1/synthetic-scenarios",
-        bearerToken,
-      )
-        .then((res) => {
-          if (res.scenarios?.length) setScenarios(res.scenarios);
-        })
-        .catch(() => {
-          // Fallback to default scenario list if unavailable
-        }),
-    ];
-
-    if (sessionInfo.canImport) {
-      sideFetches.push(
-        requestJson<{ files: ImportFileEntry[] }>("/api/v1/ami/import-files", bearerToken)
-          .then((res) => {
-            setImportFiles(res.files);
-          })
-          .catch(() => {
-            setImportFiles([]);
-          }),
-      );
-    } else {
-      setImportFiles([]);
-    }
+    const scenariosFetch = requestJson<{ scenarios: SyntheticScenarioOption[] }>(
+      "/api/v1/synthetic-scenarios",
+      bearerToken,
+    )
+      .then((res) => {
+        if (res.scenarios?.length) setScenarios(res.scenarios);
+      })
+      .catch(() => {
+        // Keep default scenario definitions when unavailable
+      });
 
     const target =
       (preferredRunId
@@ -470,22 +429,10 @@ export function App() {
       runsResponse.runs[0];
 
     if (target) {
-      await Promise.all([loadRun(target.run_id, bearerToken), ...sideFetches]);
-      if (comparisonRunId && comparisonRunId !== target.run_id) {
-        const compExists = runsResponse.runs.some((run) => run.run_id === comparisonRunId);
-        if (!compExists) {
-          setComparisonRunId("");
-          setComparison(undefined);
-        }
-      } else {
-        setComparisonRunId("");
-        setComparison(undefined);
-      }
+      await Promise.all([loadRun(target.run_id, bearerToken), scenariosFetch]);
     } else {
-      await Promise.all(sideFetches);
+      await scenariosFetch;
       setSelectedRunId("");
-      setComparisonRunId("");
-      setComparison(undefined);
       setSeries([]);
       setEventPage(1);
       setDashboard(await requestJson<DashboardResponse>("/api/v1/dashboard", bearerToken));
@@ -522,11 +469,8 @@ export function App() {
     setSession(undefined);
     setRuns([]);
     setSelectedRunId("");
-    setComparisonRunId("");
     setDashboard(undefined);
-    setComparison(undefined);
     setSeries([]);
-    setImportFiles([]);
     setEventPage(1);
     setError(undefined);
     setStatusMessage("Oturum sonlandırıldı ve yerel belirteç bellekten temizlendi.");
@@ -539,7 +483,7 @@ export function App() {
     setStatusMessage(undefined);
     try {
       await refreshWorkspace(token, selectedRunId || undefined);
-      setStatusMessage("Simülasyon verileri ve içe aktarma klasörü güncellendi.");
+      setStatusMessage("Simülasyon verileri güncellendi.");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Veriler yenilenemedi.");
     } finally {
@@ -547,24 +491,10 @@ export function App() {
     }
   }
 
-  async function handleRefreshImportFiles() {
-    if (!token || !session?.canImport) return;
-    setError(undefined);
-    try {
-      const res = await requestJson<{ files: ImportFileEntry[] }>(
-        "/api/v1/ami/import-files",
-        token,
-      );
-      setImportFiles(res.files);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "İçe aktarma klasörü okunamadı.");
-    }
-  }
-
   async function handleRunSyntheticTest(event: FormEvent) {
     event.preventDefault();
-    if (!token || operationBusy) return;
-    setOperationBusy("synthetic");
+    if (!token || creatingTest) return;
+    setCreatingTest(true);
     setError(undefined);
     setStatusMessage(undefined);
     try {
@@ -582,94 +512,19 @@ export function App() {
       });
       await refreshWorkspace(token, created.runId);
       setStatusMessage(
-        `Yeni sentetik test oluşturuldu ve yüklendi (${created.measurementCount} ölçüm, ${created.eventCount} olay). Önceki çalıştırmalar korundu.`,
+        `Yeni test oluşturuldu ve yüklendi (${created.measurementCount} ölçüm, ${created.eventCount} olay).`,
       );
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Sentetik test oluşturulamadı.");
     } finally {
-      setOperationBusy(null);
+      setCreatingTest(false);
     }
   }
 
-  async function handleImportFile(fileName: string) {
-    const trimmed = fileName.trim();
-    if (!trimmed || !token || operationBusy) return;
-    setOperationBusy("import");
-    setError(undefined);
-    setStatusMessage(undefined);
-    try {
-      const result = await requestJson<{
-        runId: string;
-        measurementCount: number;
-        eventCount: number;
-        sourceKind?: string;
-      }>("/api/v1/ami/import-file", token, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ metadataFileName: trimmed }),
-      });
-      setMetadataFileName("");
-      await refreshWorkspace(token, result.runId);
-      setStatusMessage(
-        `${result.sourceKind === "matlab" ? "MATLAB/Simulink çıktısı" : "Sözleşme 1.0 paketi"} içe aktarıldı (${result.measurementCount} ölçüm, ${result.eventCount} olay).`,
-      );
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Paket içe aktarılamadı.");
-    } finally {
-      setOperationBusy(null);
-    }
-  }
-
-  async function chooseRun(runId: string) {
-    if (!token) return;
-    setLoading(true);
-    setError(undefined);
-    try {
-      await requestJson(`/api/v1/simulation-runs/${encodeURIComponent(runId)}/select`, token, {
-        method: "POST",
-      });
-      await loadRun(runId, token, bucketMinutes);
-      if (comparisonRunId === runId) {
-        setComparisonRunId("");
-        setComparison(undefined);
-      }
-      setRuns((previous) =>
-        previous.map((item) => ({ ...item, active: item.run_id === runId ? 1 : 0 })),
-      );
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Çalıştırma seçilemedi.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function chooseComparison(runId: string) {
-    if (!token) return;
-    setError(undefined);
-    try {
-      setComparisonRunId(runId);
-      setComparison(
-        runId
-          ? await requestJson<DashboardResponse>(
-              `/api/v1/dashboard?runId=${encodeURIComponent(runId)}`,
-              token,
-            )
-          : undefined,
-      );
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Karşılaştırma yüklenemedi.");
-    }
-  }
-
-  const runOptionLabels = useMemo(() => buildRunOptionLabels(runs), [runs]);
   const currentRun = dashboard?.run;
   const activeRunMeta = useMemo(
     () => runs.find((run) => run.run_id === selectedRunId) ?? currentRun,
     [runs, selectedRunId, currentRun],
-  );
-  const sourceInfo = useMemo(
-    () => (activeRunMeta ? classifyRunSource(activeRunMeta) : undefined),
-    [activeRunMeta],
   );
   const primaryTime = useMemo(
     () => (activeRunMeta ? formatRunPrimaryTime(activeRunMeta) : undefined),
@@ -687,17 +542,6 @@ export function App() {
   const tariff = dashboard?.billing?.tariff;
   const bill = dashboard?.billing?.bill;
   const energyTotal = energy?.total_kwh ?? energy?.total_active_kwh;
-  const comparisonEnergyTotal =
-    comparison?.energy?.total_kwh ?? comparison?.energy?.total_active_kwh;
-
-  const costDifference =
-    bill?.totalMicrolira !== undefined && comparison?.billing?.bill?.totalMicrolira !== undefined
-      ? bill.totalMicrolira - comparison.billing.bill.totalMicrolira
-      : undefined;
-  const energyDifference =
-    energyTotal !== undefined && comparisonEnergyTotal !== undefined
-      ? energyTotal - comparisonEnergyTotal
-      : undefined;
 
   const lastMeasurementFormatted = useMemo(() => {
     if (!measurement?.measured_at) return undefined;
@@ -768,7 +612,7 @@ export function App() {
                 type="button"
                 className="btn-secondary"
                 onClick={() => void handleRefresh()}
-                disabled={loading || Boolean(operationBusy)}
+                disabled={loading || creatingTest}
               >
                 Yenile
               </button>
@@ -786,7 +630,7 @@ export function App() {
                 type="button"
                 className="btn-ghost danger"
                 onClick={handleDisconnect}
-                disabled={loading || Boolean(operationBusy)}
+                disabled={loading || creatingTest}
               >
                 Bağlantıyı kes
               </button>
@@ -804,8 +648,8 @@ export function App() {
               </h2>
               <p>
                 {connected
-                  ? "Yeni bir rol veya belirteçle oturumu güncellemek için geçerli token değerini girin. Mevcut belirteç hiçbir zaman ekranda gösterilmez."
-                  : "Kayıtlı simülasyon verilerini görüntülemek, karşılaştırmak veya yeni testler başlatmak için .env dosyasındaki yerel erişim belirtecini girin."}
+                  ? "Oturumu farklı bir belirteçle güncellemek için geçerli token değerini girin. Mevcut belirteç ekranda gösterilmez."
+                  : "Kayıtlı simülasyon verilerini görüntülemek ve yeni testler başlatmak için .env dosyasındaki yerel erişim belirtecini girin."}
               </p>
             </div>
             <form onSubmit={(event) => void handleConnect(event)} className="token-form">
@@ -848,9 +692,9 @@ export function App() {
           <section className="panel empty-state" aria-label="Bağlantı bekleniyor">
             <h2>HAN ekranı bağlantı bekliyor</h2>
             <p>
-              Güvenlik politikası gereği sayaç ölçümleri ve simülasyon çalıştırmaları yalnızca
-              kimlik doğrulaması yapılmış yerel oturumda yüklenir. Yukarıdaki alana yerel erişim
-              belirtecinizi girerek bağlanabilirsiniz.
+              Sayaç ölçümleri ve simülasyon çalıştırmaları yalnızca kimlik doğrulaması yapılmış
+              yerel oturumda yüklenir. Yukarıdaki alana yerel erişim belirtecinizi girerek
+              bağlanabilirsiniz.
             </p>
           </section>
         )}
@@ -866,168 +710,42 @@ export function App() {
             <span className="chip warning">Veri yok (0 çalıştırma)</span>
             <h2>Sistemde henüz yüklü simülasyon verisi bulunmuyor</h2>
             <p>
-              Yerel SQLite veritabanında kayıtlı bir Sözleşme 1.0 simülasyon çalıştırması yok. Hemen
-              aşağıdan yeni bir <strong>Sentetik test</strong> oluşturabilir veya{" "}
-              <code>imports/</code> klasöründeki bir <strong>MATLAB/Simulink çıktısını</strong> içe
-              aktarabilirsiniz.
+              Yerel SQLite veritabanında kayıtlı bir simülasyon çalıştırması yok. Aşağıdaki alandan
+              senaryo seçerek yeni bir test oluşturabilirsiniz.
             </p>
           </section>
         )}
 
-        {connected && viewState === "loaded" && activeRunMeta && sourceInfo && primaryTime && (
-          <>
-            <section className="panel run-summary-banner" aria-labelledby="active-run-heading">
-              <div className="run-summary-top">
-                <div>
-                  <div className="run-badges">
-                    <span className="chip ok">Veri Yüklendi</span>
-                    <span
-                      className={`chip ${
-                        sourceInfo.kind === "matlab"
-                          ? "matlab"
-                          : sourceInfo.kind === "synthetic"
-                            ? "warning"
-                            : "neutral"
-                      }`}
-                    >
-                      {sourceInfo.badgeLabel}
-                    </span>
-                    <span className="chip neutral">
-                      {activeRunMeta.data_type === "model" ? "Model Modu" : "Test Senaryosu"}
-                    </span>
-                  </div>
-                  <h2 id="active-run-heading">
-                    {activeRunMeta.scenario_label ?? "Aktif Simülasyon Çalıştırması"} ·{" "}
-                    <span className="tabular">{primaryTime.label}</span>
-                    {!primaryTime.hasExactTime ? (
-                      <small className="time-missing"> (saat bilgisi metadata’da yok)</small>
-                    ) : null}
-                  </h2>
-                </div>
+        {connected && viewState === "loaded" && activeRunMeta && primaryTime && (
+          <section className="panel run-summary-banner" aria-labelledby="active-run-heading">
+            <div className="run-summary-header">
+              <p className="eyebrow">Aktif Simülasyon</p>
+              <h2 id="active-run-heading">
+                {activeRunMeta.scenario_label ?? "Aktif Simülasyon Çalıştırması"}
+              </h2>
+            </div>
 
-                <nav className="quick-jump" aria-label="Bölüm bağlantıları">
-                  <a href="#electric-section">Ölçümler</a>
-                  <a href="#power-section">Güç Grafiği</a>
-                  <a href="#battery-section">Batarya</a>
-                  <a href="#events-section">Olaylar ({activeRunMeta.event_count})</a>
-                </nav>
+            <div className="summary-facts">
+              <div>
+                <span className="fact-label">Çalıştırma zamanı</span>
+                <strong className="tabular">
+                  {primaryTime.label}
+                  {primaryTime.hasExactTime ? ` (${primaryTime.timezoneLabel})` : ""}
+                </strong>
               </div>
-
-              <div className="summary-facts">
-                <div>
-                  <span className="fact-label">Çalıştırma zamanı</span>
-                  <strong className="tabular">
-                    {primaryTime.label} ({primaryTime.timezoneLabel})
-                  </strong>
-                </div>
-                <div>
-                  <span className="fact-label">Kapsam (Ölçüm / Olay)</span>
-                  <strong className="tabular">
-                    {activeRunMeta.measurement_count.toLocaleString("tr-TR")} ölçüm ·{" "}
-                    {activeRunMeta.event_count.toLocaleString("tr-TR")} olay
-                  </strong>
-                </div>
-                <div>
-                  <span className="fact-label">Son ölçüm zamanı</span>
-                  <strong className="tabular">{lastMeasurementFormatted ?? "—"}</strong>
-                </div>
-                <div>
-                  <span className="fact-label">Veri kaynağı</span>
-                  <strong>
-                    {sourceInfo.kind === "matlab"
-                      ? `MATLAB / Simulink${activeRunMeta.matlab_version ? ` (${activeRunMeta.matlab_version})` : ""}`
-                      : sourceInfo.kind === "synthetic"
-                        ? "Node.js Sentetik Uyumluluk Motoru"
-                        : activeRunMeta.source}
-                  </strong>
-                </div>
+              <div>
+                <span className="fact-label">Kapsam (Ölçüm / Olay)</span>
+                <strong className="tabular">
+                  {activeRunMeta.measurement_count.toLocaleString("tr-TR")} ölçüm ·{" "}
+                  {activeRunMeta.event_count.toLocaleString("tr-TR")} olay
+                </strong>
               </div>
-
-              <p className="provenance-note">{sourceInfo.description}</p>
-
-              <details className="tech-details">
-                <summary>Teknik ayrıntılar (run_id, dosya özeti ve içe aktarma bilgisi)</summary>
-                <dl className="tech-grid">
-                  <div>
-                    <dt>Run ID</dt>
-                    <dd className="mono">{activeRunMeta.run_id}</dd>
-                  </div>
-                  <div>
-                    <dt>Simüle edilen gün</dt>
-                    <dd className="tabular">{formatCalendarDay(activeRunMeta.day)}</dd>
-                  </div>
-                  <div>
-                    <dt>İçe aktarma zamanı</dt>
-                    <dd className="tabular">
-                      {formatRunTimestamp(activeRunMeta.imported_at, "+03:00") ??
-                        activeRunMeta.imported_at ??
-                        "—"}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Metadata dosyası</dt>
-                    <dd className="mono">{activeRunMeta.metadata_filename ?? "—"}</dd>
-                  </div>
-                  <div>
-                    <dt>Ölçüm SHA-256</dt>
-                    <dd className="mono">{activeRunMeta.measurement_sha256 ?? "—"}</dd>
-                  </div>
-                  <div>
-                    <dt>Olaylar SHA-256</dt>
-                    <dd className="mono">{activeRunMeta.events_sha256 ?? "—"}</dd>
-                  </div>
-                </dl>
-              </details>
-            </section>
-
-            <section className="panel selector-panel" aria-labelledby="run-title">
-              <div className="section-heading">
-                <div>
-                  <p className="eyebrow">Geçmiş ve Kıyaslama</p>
-                  <h2 id="run-title">Simülasyon çalıştırması seçimi</h2>
-                </div>
-                <span className="muted-count tabular">{runs.length} kayıtlı çalıştırma</span>
+              <div>
+                <span className="fact-label">Son ölçüm zamanı</span>
+                <strong className="tabular">{lastMeasurementFormatted ?? "—"}</strong>
               </div>
-              <div className="selector-grid">
-                <label>
-                  Gösterilen çalıştırma
-                  <select
-                    value={selectedRunId}
-                    onChange={(event) => void chooseRun(event.target.value)}
-                    disabled={loading || Boolean(operationBusy)}
-                  >
-                    {runs.map((run) => (
-                      <option key={run.run_id} value={run.run_id}>
-                        {runOptionLabels.get(run.run_id) ?? run.run_id}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  Karşılaştırma çalıştırması
-                  <select
-                    value={comparisonRunId}
-                    onChange={(event) => void chooseComparison(event.target.value)}
-                    disabled={loading || Boolean(operationBusy) || runs.length < 2}
-                  >
-                    <option value="">
-                      {runs.length < 2
-                        ? "Karşılaştırma için en az 2 çalıştırma gerekir"
-                        : "Karşılaştırma seçilmedi"}
-                    </option>
-                    {runs
-                      .filter((run) => run.run_id !== selectedRunId)
-                      .map((run) => (
-                        <option key={run.run_id} value={run.run_id}>
-                          {runOptionLabels.get(run.run_id) ?? run.run_id}
-                        </option>
-                      ))}
-                  </select>
-                </label>
-              </div>
-            </section>
-          </>
+            </div>
+          </section>
         )}
 
         {connected && (
@@ -1035,50 +753,29 @@ export function App() {
             <div className="section-heading">
               <div>
                 <p className="eyebrow">Simülasyon Yönetimi</p>
-                <h2 id="new-test-title">Yeni test oluştur veya MATLAB çıktısı içe aktar</h2>
-              </div>
-              <div className="tab-group" role="tablist" aria-label="Veri oluşturma yöntemi">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={createTab === "synthetic"}
-                  className={createTab === "synthetic" ? "tab active" : "tab"}
-                  onClick={() => setCreateTab("synthetic")}
-                >
-                  Sentetik test oluştur
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={createTab === "matlab"}
-                  className={createTab === "matlab" ? "tab active" : "tab"}
-                  onClick={() => setCreateTab("matlab")}
-                >
-                  MATLAB çıktısı içe aktar
-                </button>
+                <h2 id="new-test-title">Yeni test oluştur</h2>
               </div>
             </div>
 
             {!session?.canImport ? (
               <div className="banner banner-warning">
-                Bu oturum salt okunur <strong>{session?.role}</strong> yetkisiyle açık. Yeni
-                sentetik test başlatmak veya MATLAB paketi içe aktarmak için <code>operator</code>{" "}
-                veya <code>admin</code> belirteci kullanın.
+                Bu oturum salt okunur <strong>{session?.role}</strong> yetkisiyle açık. Yeni test
+                başlatmak için <code>operator</code> veya <code>admin</code> belirteci kullanın.
               </div>
-            ) : createTab === "synthetic" ? (
+            ) : (
               <form
                 onSubmit={(event) => void handleRunSyntheticTest(event)}
                 className="synthetic-form"
               >
                 <div className="form-grid">
                   <label>
-                    Sentetik test senaryosu
+                    Test senaryosu
                     <select
                       value={selectedScenario}
                       onChange={(event) =>
                         setSelectedScenario(event.target.value as SyntheticScenarioOption["id"])
                       }
-                      disabled={Boolean(operationBusy)}
+                      disabled={creatingTest}
                     >
                       {scenarios.map((scenario) => (
                         <option key={scenario.id} value={scenario.id}>
@@ -1093,143 +790,26 @@ export function App() {
                       type="date"
                       value={syntheticDay}
                       onChange={(event) => setSyntheticDay(event.target.value)}
-                      disabled={Boolean(operationBusy)}
+                      disabled={creatingTest}
                       required
                     />
                   </label>
                   <div className="form-submit-cell">
                     <button
                       type="submit"
-                      disabled={Boolean(operationBusy) || loading}
+                      disabled={creatingTest || loading}
                       className="btn-primary"
                     >
-                      {operationBusy === "synthetic"
-                        ? "Test çalıştırılıyor…"
-                        : "Sentetik testi çalıştır"}
+                      {creatingTest ? "Test çalıştırılıyor…" : "Testi başlat"}
                     </button>
                   </div>
                 </div>
                 {activeScenarioInfo ? (
                   <p className="scenario-desc">
-                    <strong>Senaryo kapsamı:</strong> {activeScenarioInfo.description}{" "}
-                    <span className="muted-inline">
-                      (Node.js Sözleşme 1.0 sentetik üreticisi ile 1440 dakikalık yeni veri üretir;
-                      gerçek MATLAB çalıştırması değildir.)
-                    </span>
+                    <strong>Senaryo kapsamı:</strong> {activeScenarioInfo.description}
                   </p>
                 ) : null}
               </form>
-            ) : (
-              <div className="matlab-import-area">
-                <p className="scenario-desc">
-                  Gerçek <code>Akilli_Sayac.slx</code> simülasyonları Windows üzerinde MATLAB R2026b
-                  ile çalıştırılır (<code>veri_aktar</code> veya{" "}
-                  <code>gosteri_gunu(&apos;veri&apos;)</code>). Üretilen 3 Sözleşme 1.0 dosyasını{" "}
-                  <code>imports/</code> klasörüne kopyaladıktan sonra sunucuyu yeniden başlatmadan
-                  aşağıdan içe aktarabilirsiniz.
-                </p>
-
-                <div className="import-list-header">
-                  <h3>
-                    <code>imports/</code> klasöründeki paketler
-                  </h3>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => void handleRefreshImportFiles()}
-                    disabled={Boolean(operationBusy)}
-                  >
-                    Klasörü tara
-                  </button>
-                </div>
-
-                {importFiles.length ? (
-                  <ul className="import-file-list">
-                    {importFiles.map((file) => {
-                      const isMatlabPkg = file.sourceKind === "matlab";
-                      return (
-                        <li key={file.fileName} className="import-file-item">
-                          <div className="import-file-meta">
-                            <div className="import-file-title">
-                              <strong className="mono">{file.fileName}</strong>
-                              <span
-                                className={`chip ${
-                                  isMatlabPkg
-                                    ? "matlab"
-                                    : file.sourceKind === "synthetic"
-                                      ? "warning"
-                                      : "neutral"
-                                }`}
-                              >
-                                {isMatlabPkg
-                                  ? `MATLAB${file.isFixture ? " Kesit" : ""}`
-                                  : file.sourceKind === "synthetic"
-                                    ? "Sentetik"
-                                    : "Sözleşme 1.0"}
-                              </span>
-                              {file.alreadyImported ? (
-                                <span className="chip ok">İçe aktarıldı</span>
-                              ) : null}
-                            </div>
-                            <span className="import-file-sub">
-                              {file.readable
-                                ? `${formatCalendarDay(file.day)} · ${file.measurementCount ?? "?"} ölçüm · ${file.eventCount ?? "?"} olay${file.executedAt ? ` · ${formatRunTimestamp(file.executedAt)}` : ""}`
-                                : "Metadata dosyası okunamadı veya Sözleşme 1.0 formatıyla uyuşmuyor."}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            disabled={
-                              !file.readable || file.alreadyImported || Boolean(operationBusy)
-                            }
-                            onClick={() => void handleImportFile(file.fileName)}
-                          >
-                            {file.alreadyImported
-                              ? "Kayıtlı"
-                              : operationBusy === "import"
-                                ? "Aktarılıyor…"
-                                : "İçe aktar"}
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                ) : (
-                  <div className="empty-inline">
-                    <code>imports/</code> klasöründe taranabilir Sözleşme 1.0 meta dosyası
-                    bulunamadı.
-                  </div>
-                )}
-
-                <form
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void handleImportFile(metadataFileName);
-                  }}
-                  className="manual-import-form"
-                >
-                  <label htmlFor="import-meta-file">Dosya adıyla manuel içe aktar</label>
-                  <div className="manual-import-row">
-                    <input
-                      id="import-meta-file"
-                      type="text"
-                      placeholder="meta_2026-12-07.json"
-                      value={metadataFileName}
-                      onChange={(event) => setMetadataFileName(event.target.value)}
-                      disabled={Boolean(operationBusy)}
-                      required
-                    />
-                    <button
-                      type="submit"
-                      className="btn-secondary"
-                      disabled={Boolean(operationBusy) || !metadataFileName.trim()}
-                    >
-                      {operationBusy === "import" ? "Aktarılıyor…" : "Paketi içe aktar"}
-                    </button>
-                  </div>
-                </form>
-              </div>
             )}
           </section>
         )}
@@ -1324,177 +904,143 @@ export function App() {
               <PowerChart points={series} showBatteryOverlay={showBatteryOverlay} />
             </section>
 
-            {comparison ? (
-              <section id="comparison-section" className="panel" aria-labelledby="compare-title">
-                <div className="section-heading">
-                  <div>
-                    <p className="eyebrow">Senaryo Kıyaslaması</p>
-                    <h2 id="compare-title">Aktif çalıştırma ve karşılaştırma farkları</h2>
-                  </div>
+            <section id="electric-section" className="panel" aria-labelledby="electric-title">
+              <div className="section-heading">
+                <div>
+                  <p className="eyebrow">Elektriksel Ölçümler</p>
+                  <h2 id="electric-title">Son dakika kaydı</h2>
                 </div>
-                <div className="metrics compact">
-                  <Metric
-                    label="Seçilen çalıştırma"
-                    value={runOptionLabels.get(selectedRunId) ?? selectedRunId}
-                  />
-                  <Metric
-                    label="Karşılaştırılan"
-                    value={runOptionLabels.get(comparisonRunId) ?? comparisonRunId}
-                  />
-                  <Metric
-                    label="Net enerji farkı"
-                    value={
-                      energyDifference !== undefined
-                        ? `${energyDifference >= 0 ? "+" : ""}${energyDifference.toFixed(3)}`
-                        : undefined
-                    }
-                    unit="kWh"
-                    note="Aktif eksi karşılaştırılan"
-                  />
-                  <Metric
-                    label="Maliyet farkı"
-                    value={formatMoney(costDifference)}
-                    note="Aktif eksi karşılaştırılan"
-                  />
-                </div>
-              </section>
-            ) : null}
-
-            <div className="two-col-panels">
-              <section id="electric-section" className="panel" aria-labelledby="electric-title">
-                <div className="section-heading">
-                  <div>
-                    <p className="eyebrow">Elektriksel Ölçümler</p>
-                    <h2 id="electric-title">Son dakika kaydı</h2>
-                  </div>
-                  <span
-                    className={
-                      measurement?.valid === 0 || measurement?.valid === undefined
-                        ? "chip warning"
-                        : "chip ok"
-                    }
-                  >
-                    {measurement?.valid === 1
-                      ? "Ölçüm geçerli"
-                      : measurement?.valid === 0
-                        ? "Ölçüm geçersiz"
-                        : "Kalite bayrağı yok"}
-                  </span>
-                </div>
-                <div className="metrics">
-                  <Metric
-                    label="Gerilim"
-                    value={formatNumber(measurement?.voltage_rms_v)}
-                    unit="V rms"
-                  />
-                  <Metric
-                    label="Akım"
-                    value={formatNumber(measurement?.current_rms_a)}
-                    unit="A rms"
-                  />
-                  <Metric
-                    label="Aktif güç"
-                    value={formatNumber(measurement?.active_power_w)}
-                    unit="W"
-                    note="Şebekeden net çekilen"
-                  />
-                  <Metric
-                    label="Reaktif güç"
-                    value={formatNumber(measurement?.reactive_power_var)}
-                    unit="var"
-                  />
-                  <Metric
-                    label="Görünür güç"
-                    value={formatNumber(measurement?.apparent_power_va)}
-                    unit="VA"
-                  />
-                  <Metric
-                    label="cosφ"
-                    value={formatNumber(measurement?.cos_phi, 3)}
-                    note="İşareti aktif gücü izler"
-                  />
-                  <Metric
-                    label="Endüktif / kapasitif"
-                    value={
-                      energy
-                        ? `${formatNumber(energy.inductive_kvarh, 3)} / ${formatNumber(energy.capacitive_kvarh, 3)}`
-                        : undefined
-                    }
-                    unit="kVArh"
-                  />
-                  <Metric
-                    label="Çalıştırma rölesi"
-                    value={runRelayState ? formatRelayState(runRelayState) : undefined}
-                    note={
-                      measurement?.relay_command !== undefined
-                        ? `Komut: ${measurement.relay_command} (1: enerji ver, 0: kes)`
-                        : undefined
-                    }
-                  />
-                </div>
-              </section>
-
-              <div className="stacked-col">
-                <section id="battery-section" className="panel" aria-labelledby="battery-title">
-                  <p className="eyebrow">Batarya Yönetimi</p>
-                  <h2 id="battery-title">Depolama durumu</h2>
-                  <div className="metrics compact">
-                    <Metric
-                      label="Doluluk (SOC)"
-                      value={socPercent !== undefined ? socPercent.toFixed(1) : undefined}
-                      unit="%"
-                    />
-                    <Metric
-                      label="Çalışma modu"
-                      value={formatBatteryMode(measurement?.battery_mode)}
-                    />
-                    <Metric
-                      label="Batarya gücü"
-                      value={formatNumber(measurement?.battery_power_w)}
-                      unit="W"
-                      note="+ deşarj, − şarj"
-                    />
-                  </div>
-                </section>
-
-                <section className="panel" aria-labelledby="billing-title">
-                  <div className="section-heading">
-                    <div>
-                      <p className="eyebrow">Faturalandırma</p>
-                      <h2 id="billing-title">Sabitlenmiş tarife snapshot’ı</h2>
-                    </div>
-                    {tariff?.demonstration ? (
-                      <span className="chip warning">Demonstrasyon fiyatı</span>
-                    ) : null}
-                  </div>
-                  <div className="metrics compact">
-                    <Metric
-                      label="T1 / T2 / T3 fiyatı"
-                      value={
-                        tariff?.pricesMicroliraPerKWh
-                          ? `${formatNumber((tariff.pricesMicroliraPerKWh.t1 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t2 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t3 ?? 0) / 1_000_000, 2)}`
-                          : undefined
-                      }
-                      unit="TL/kWh"
-                    />
-                    <Metric
-                      label="Dağıtım bedeli"
-                      value={
-                        tariff?.pricesMicroliraPerKWh?.distribution === undefined
-                          ? undefined
-                          : formatNumber(tariff.pricesMicroliraPerKWh.distribution / 1_000_000, 2)
-                      }
-                      unit="TL/kWh"
-                    />
-                    <Metric
-                      label="Fiyatlanmayan ihracat"
-                      value={dashboard?.billing?.excluded_net_export_wh}
-                      unit="Wh"
-                      note="Otomatik indirim uygulanmaz"
-                    />
-                  </div>
-                </section>
+                <span
+                  className={
+                    measurement?.valid === 0 || measurement?.valid === undefined
+                      ? "chip warning"
+                      : "chip ok"
+                  }
+                >
+                  {measurement?.valid === 1
+                    ? "Ölçüm geçerli"
+                    : measurement?.valid === 0
+                      ? "Ölçüm geçersiz"
+                      : "Kalite bayrağı yok"}
+                </span>
               </div>
+              <div className="metrics metrics-four-col">
+                <Metric
+                  label="Gerilim"
+                  value={formatNumber(measurement?.voltage_rms_v)}
+                  unit="V rms"
+                />
+                <Metric
+                  label="Akım"
+                  value={formatNumber(measurement?.current_rms_a)}
+                  unit="A rms"
+                />
+                <Metric
+                  label="Aktif güç"
+                  value={formatNumber(measurement?.active_power_w)}
+                  unit="W"
+                  note="Şebekeden net çekilen"
+                />
+                <Metric
+                  label="Reaktif güç"
+                  value={formatNumber(measurement?.reactive_power_var)}
+                  unit="var"
+                />
+                <Metric
+                  label="Görünür güç"
+                  value={formatNumber(measurement?.apparent_power_va)}
+                  unit="VA"
+                />
+                <Metric
+                  label="cosφ"
+                  value={formatNumber(measurement?.cos_phi, 3)}
+                  note="İşareti aktif gücü izler"
+                />
+                <Metric
+                  label="Endüktif / kapasitif"
+                  value={
+                    energy
+                      ? `${formatNumber(energy.inductive_kvarh, 3)} / ${formatNumber(energy.capacitive_kvarh, 3)}`
+                      : undefined
+                  }
+                  unit="kVArh"
+                />
+                <Metric
+                  label="Çalıştırma rölesi"
+                  value={runRelayState ? formatRelayState(runRelayState) : undefined}
+                  note={
+                    measurement?.relay_command !== undefined
+                      ? `Komut: ${measurement.relay_command} (1: enerji ver, 0: kes)`
+                      : undefined
+                  }
+                />
+              </div>
+            </section>
+
+            <div className="two-col-equal">
+              <section id="battery-section" className="panel" aria-labelledby="battery-title">
+                <div className="section-heading">
+                  <div>
+                    <p className="eyebrow">Batarya Yönetimi</p>
+                    <h2 id="battery-title">Depolama durumu</h2>
+                  </div>
+                </div>
+                <div className="metrics metrics-three-col">
+                  <Metric
+                    label="Doluluk (SOC)"
+                    value={socPercent !== undefined ? socPercent.toFixed(1) : undefined}
+                    unit="%"
+                  />
+                  <Metric
+                    label="Çalışma modu"
+                    value={formatBatteryMode(measurement?.battery_mode)}
+                  />
+                  <Metric
+                    label="Batarya gücü"
+                    value={formatNumber(measurement?.battery_power_w)}
+                    unit="W"
+                    note="+ deşarj, − şarj"
+                  />
+                </div>
+              </section>
+
+              <section className="panel" aria-labelledby="billing-title">
+                <div className="section-heading">
+                  <div>
+                    <p className="eyebrow">Faturalandırma</p>
+                    <h2 id="billing-title">Sabitlenmiş tarife snapshot’ı</h2>
+                  </div>
+                  {tariff?.demonstration ? (
+                    <span className="chip warning">Demonstrasyon fiyatı</span>
+                  ) : null}
+                </div>
+                <div className="metrics metrics-three-col">
+                  <Metric
+                    label="T1 / T2 / T3 fiyatı"
+                    value={
+                      tariff?.pricesMicroliraPerKWh
+                        ? `${formatNumber((tariff.pricesMicroliraPerKWh.t1 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t2 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t3 ?? 0) / 1_000_000, 2)}`
+                        : undefined
+                    }
+                    unit="TL/kWh"
+                  />
+                  <Metric
+                    label="Dağıtım bedeli"
+                    value={
+                      tariff?.pricesMicroliraPerKWh?.distribution === undefined
+                        ? undefined
+                        : formatNumber(tariff.pricesMicroliraPerKWh.distribution / 1_000_000, 2)
+                    }
+                    unit="TL/kWh"
+                  />
+                  <Metric
+                    label="Fiyatlanmayan ihracat"
+                    value={dashboard?.billing?.excluded_net_export_wh}
+                    unit="Wh"
+                    note="Otomatik indirim uygulanmaz"
+                  />
+                </div>
+              </section>
             </div>
 
             <section id="events-section" className="panel events" aria-labelledby="events-title">

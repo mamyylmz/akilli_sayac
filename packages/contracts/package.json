@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./tariff-soc": {
+      "types": "./dist/tariff-soc.d.ts",
+      "default": "./dist/tariff-soc.js"
     }
   },
   "scripts": {

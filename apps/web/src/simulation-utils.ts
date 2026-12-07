@@ -1,3 +1,23 @@
+import {
+  classifyTariffPeriod,
+  TARIFF_BOUNDARIES,
+  type TariffPeriodKey,
+} from "@akilli-sayac/contracts/tariff-soc";
+
+export {
+  classifyTariffPeriod,
+  computeBatterySocSummary,
+  TARIFF_AXIS_TICKS,
+  TARIFF_BANDS,
+  TARIFF_BOUNDARIES,
+  tariffPeriodLabel,
+  type BatterySocSummary,
+  type SocPeriodStats,
+  type SocSampleInput,
+  type TariffBand,
+  type TariffPeriodKey,
+} from "@akilli-sayac/contracts/tariff-soc";
+
 export interface SimulationRun {
   run_id: string;
   meter_id?: string;
@@ -34,50 +54,6 @@ export interface SimulationEventItem {
 }
 
 export type PageSize = 10 | 20 | 50;
-
-export type TariffPeriodKey = "gece" | "gunduz" | "puant";
-
-export interface TariffBand {
-  id: string;
-  period: TariffPeriodKey;
-  label: string;
-  startMinute: number;
-  endMinute: number;
-}
-
-export const TARIFF_BANDS: readonly TariffBand[] = [
-  { id: "gece-1", period: "gece", label: "Gece", startMinute: 0, endMinute: 360 },
-  { id: "gunduz", period: "gunduz", label: "Gündüz", startMinute: 360, endMinute: 1020 },
-  { id: "puant", period: "puant", label: "Puant", startMinute: 1020, endMinute: 1320 },
-  { id: "gece-2", period: "gece", label: "Gece", startMinute: 1320, endMinute: 1440 },
-] as const;
-
-export const TARIFF_BOUNDARIES = [360, 1020, 1320] as const;
-
-export const TARIFF_AXIS_TICKS: ReadonlyArray<{ minute: number; label: string }> = [
-  { minute: 0, label: "00:00" },
-  { minute: 360, label: "06:00" },
-  { minute: 1020, label: "17:00" },
-  { minute: 1320, label: "22:00" },
-  { minute: 1440, label: "24:00" },
-] as const;
-
-/**
- * Classifies a minute of day (`0 <= minute < 1440`, UTC+3 year-round Turkey multi-tariff)
- * into `gece` (00:00–06:00, 22:00–24:00), `gunduz` (06:00–17:00), or `puant` (17:00–22:00).
- */
-export function classifyTariffPeriod(minute: number): TariffPeriodKey {
-  const normalized = ((minute % 1440) + 1440) % 1440;
-  if (normalized >= 360 && normalized < 1020) return "gunduz";
-  if (normalized >= 1020 && normalized < 1320) return "puant";
-  return "gece";
-}
-
-export function tariffPeriodLabel(period: TariffPeriodKey): string {
-  if (period === "gunduz") return "Gündüz";
-  if (period === "puant") return "Puant";
-  return "Gece";
-}
 
 export interface TariffSeriesInputPoint {
   minute: number;

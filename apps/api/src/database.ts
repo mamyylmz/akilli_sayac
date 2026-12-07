@@ -8,11 +8,13 @@ import {
   type BillResult,
   type TariffConfig,
 } from "@akilli-sayac/billing";
-import type {
-  AmiEnvelope,
-  CommandResult,
-  ControlCommand,
-  MeterStatus,
+import {
+  computeBatterySocSummary,
+  type AmiEnvelope,
+  type BatterySocSummary,
+  type CommandResult,
+  type ControlCommand,
+  type MeterStatus,
 } from "@akilli-sayac/contracts";
 import type { SimulinkImportPackage } from "./simulink-import.js";
 
@@ -62,6 +64,7 @@ export interface DashboardSnapshot {
   events: Array<Record<string, unknown>>;
   run?: Record<string, unknown>;
   billing?: Record<string, unknown>;
+  batterySoc?: BatterySocSummary;
 }
 
 export interface SimulationRunMetadataSummary {
@@ -835,8 +838,8 @@ export class MeterDatabase {
                 AVG(CASE WHEN valid = 1 THEN apparent_power_va END) AS apparent_power_va,
                 SUM(interval_energy_kwh) AS interval_energy_kwh,
                 MAX(overload_warning) AS overload_warning,
-                AVG(battery_power_w) AS battery_power_w,
-                AVG(state_of_charge) AS state_of_charge
+                AVG(CASE WHEN valid = 1 THEN battery_power_w END) AS battery_power_w,
+                AVG(CASE WHEN valid = 1 THEN state_of_charge END) AS state_of_charge
          FROM simulation_measurements
          WHERE run_id = ?
          GROUP BY CAST(minute / ? AS INTEGER)
@@ -1005,12 +1008,29 @@ export class MeterDatabase {
             bill: JSON.parse(String(billingRow.bill_json)) as unknown,
           }
         : undefined;
+      const socRows = this.#database
+        .prepare(
+          `SELECT minute, valid, state_of_charge
+           FROM simulation_measurements
+           WHERE run_id = ?
+           ORDER BY minute ASC`,
+        )
+        .all(runId) as Array<{ minute: number; valid: number; state_of_charge: number }>;
+      const batterySoc = computeBatterySocSummary(
+        socRows.map((row) => ({
+          minute: row.minute,
+          valid: row.valid === 1,
+          stateOfCharge: row.state_of_charge,
+        })),
+        { unit: "fraction", defaultIntervalMinutes: 1 },
+      );
       return {
         meter,
         measurement,
         energy,
         events,
         run,
+        batterySoc,
         ...(billing ? { billing } : {}),
       };
     }

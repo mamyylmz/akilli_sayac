@@ -2,6 +2,7 @@ import { useMemo, useState, type FormEvent, type MouseEvent } from "react";
 import {
   buildContinuousTariffSegments,
   buildTariffChartSeries,
+  computeBatterySocSummary,
   formatApiErrorMessage,
   formatCalendarDay,
   formatRunPrimaryTime,
@@ -11,9 +12,11 @@ import {
   TARIFF_BANDS,
   TARIFF_BOUNDARIES,
   tariffPeriodLabel,
+  type BatterySocSummary,
   type PageSize,
   type SimulationEventItem,
   type SimulationRun,
+  type SocPeriodStats,
 } from "./simulation-utils";
 
 interface SessionInfo {
@@ -23,6 +26,39 @@ interface SessionInfo {
   canImport: boolean;
   canControlRelay: boolean;
 }
+
+export interface SyntheticScenarioOption {
+  id: "demonstration" | "overload_protection" | "grid_outage_voltage" | "normal_day";
+  label: string;
+  description: string;
+}
+
+export const DEFAULT_SCENARIOS: readonly SyntheticScenarioOption[] = [
+  {
+    id: "demonstration",
+    label: "Tam Gün Gösteri Testi",
+    description:
+      "Şebeke kesintisi, aşırı güç kilidi, yeniden bağlantı ret/kabul, gerilim dalgalanması ve kullanıcı kesmesi (12 olay).",
+  },
+  {
+    id: "overload_protection",
+    label: "Aşırı Güç ve Koruma Kilidi",
+    description:
+      "Akşam puantta 4000 W sınırını aşan yüklerle aşırı güç uyarısı, röle açma ve yeniden bağlanma kontrolü (6 olay).",
+  },
+  {
+    id: "grid_outage_voltage",
+    label: "Şebeke Kesintisi ve Gerilim Kalitesi",
+    description:
+      "Planlı/plansız şebeke kesintileri ile 207–253 V dışı gerilim düşümü ve yükselmesi senaryosu (8 olay).",
+  },
+  {
+    id: "normal_day",
+    label: "Normal Gün (Bataryalı Dengeleme)",
+    description:
+      "Gece T3 şarj ve akşam T2 deşarj ile aşırı güç sınırının altında kalan olağan günlük tüketim profili (0 olay).",
+  },
+] as const;
 
 interface DashboardResponse {
   dataStatus: string;
@@ -70,6 +106,7 @@ interface DashboardResponse {
     bill?: { totalMicrolira?: number; demonstration?: boolean; tariffId?: string };
   };
   events?: SimulationEventItem[];
+  batterySoc?: BatterySocSummary;
 }
 
 interface SeriesPoint {
@@ -90,6 +127,11 @@ function formatNumber(value: number | undefined | null, digits = 2): string | un
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   }).format(value);
+}
+
+export function formatTurkishPercent(value: number | undefined | null, digits = 1): string {
+  const formatted = formatNumber(value, digits);
+  return formatted !== undefined ? `%${formatted}` : "—";
 }
 
 function formatMoney(microlira: number | undefined): string | undefined {
@@ -505,6 +547,138 @@ export function PowerChart({
   );
 }
 
+const BATTERY_TARIFF_DISPLAY: ReadonlyArray<{
+  key: "gece" | "gunduz" | "puant";
+  label: string;
+  windowLabel: string;
+}> = [
+  { key: "gece", label: "Gece", windowLabel: "22:00–06:00" },
+  { key: "gunduz", label: "Gündüz", windowLabel: "06:00–17:00" },
+  { key: "puant", label: "Puant", windowLabel: "17:00–22:00" },
+] as const;
+
+export function BatteryManagementCard({
+  socSummary,
+  instantSocPercent,
+  batteryPowerW,
+  batteryMode,
+  relayCommand,
+}: {
+  socSummary: BatterySocSummary | undefined;
+  instantSocPercent: number | undefined;
+  batteryPowerW: number | undefined;
+  batteryMode: number | undefined;
+  relayCommand: 0 | 1 | undefined;
+}) {
+  const batteryModeInfo = formatBatteryMode(batteryMode);
+  const dailyAvg = socSummary?.daily.averagePercent;
+  const dailyProgress =
+    dailyAvg !== null && dailyAvg !== undefined && Number.isFinite(dailyAvg)
+      ? Math.max(0, Math.min(100, dailyAvg))
+      : 0;
+
+  return (
+    <section id="battery-section" className="card" aria-labelledby="battery-title">
+      <div className="section-header-bar">
+        <div>
+          <h2 id="battery-title">Batarya yönetimi</h2>
+          <p className="section-subtitle">
+            Günlük ve tarife bazlı ortalama doluluk ile çalışma modu
+          </p>
+        </div>
+        <span className={`status-chip ${batteryModeInfo.tone}`}>{batteryModeInfo.label}</span>
+      </div>
+
+      <div>
+        <div className="battery-hero">
+          <div>
+            <span className="hero-stat-label">Günlük ortalama doluluk (00:00–24:00)</span>
+            <p className="hero-stat-value tabular">{formatTurkishPercent(dailyAvg, 1)}</p>
+            <span className="sub-detail-note">
+              {socSummary?.isPartialDay
+                ? `Kısmi veri (${socSummary.totalValidMinutes}/${socSummary.totalExpectedMinutes} dk)`
+                : dailyAvg === null || dailyAvg === undefined
+                  ? "Geçerli ölçüm bulunmuyor"
+                  : "24 saat zaman ağırlıklı ortalama"}
+            </span>
+          </div>
+          <div className="instant-soc-block">
+            <span className="hero-stat-label">Anlık doluluk (son ölçüm)</span>
+            <p className="instant-soc-value tabular">
+              {formatTurkishPercent(instantSocPercent, 1)}
+            </p>
+          </div>
+        </div>
+        <progress
+          className="soc-progress"
+          value={dailyProgress}
+          max={100}
+          aria-label="Günlük ortalama batarya doluluk oranı"
+        />
+      </div>
+
+      <div
+        className="soc-tariff-grid"
+        aria-label="Tarife dilimlerine göre ortalama batarya dolulukları"
+      >
+        {BATTERY_TARIFF_DISPLAY.map((item) => {
+          const stats: SocPeriodStats | undefined = socSummary?.[item.key];
+          const avg = stats?.averagePercent ?? null;
+          const progressValue =
+            avg !== null && Number.isFinite(avg) ? Math.max(0, Math.min(100, avg)) : 0;
+          const isPartialPeriod =
+            stats !== undefined &&
+            stats.validMinutes > 0 &&
+            stats.validMinutes < stats.expectedMinutes;
+
+          return (
+            <div key={item.key} className={`soc-tariff-item ${item.key}`}>
+              <div className="soc-tariff-head">
+                <span className="soc-tariff-title">
+                  <span className={`soc-tariff-dot ${item.key}`} aria-hidden="true" />
+                  {item.label}
+                </span>
+                <span className="soc-tariff-window tabular">{item.windowLabel}</span>
+              </div>
+              <p className="soc-tariff-value tabular">{formatTurkishPercent(avg, 1)}</p>
+              <progress
+                className={`soc-progress soc-tariff-progress ${item.key}`}
+                value={progressValue}
+                max={100}
+                aria-label={`${item.label} ortalama doluluk oranı`}
+              />
+              {avg === null ? (
+                <span className="soc-tariff-note">Veri yok</span>
+              ) : isPartialPeriod && stats ? (
+                <span className="soc-tariff-note tabular">
+                  Kısmi ({stats.validMinutes}/{stats.expectedMinutes} dk)
+                </span>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="sub-details-grid">
+        <div className="sub-detail-item">
+          <span className="sub-detail-label">Batarya gücü</span>
+          <strong className="sub-detail-value">
+            {batteryPowerW !== undefined ? `${formatNumber(batteryPowerW, 2)} W` : "—"}
+          </strong>
+          <span className="sub-detail-note">+ deşarj, − şarj</span>
+        </div>
+        <div className="sub-detail-item">
+          <span className="sub-detail-label">Röle komutu</span>
+          <strong className="sub-detail-value">
+            {relayCommand === 1 ? "1 (Enerji ver)" : relayCommand === 0 ? "0 (Kes)" : "—"}
+          </strong>
+          <span className="sub-detail-note">Model kontrol sinyali</span>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 class ApiClientError extends Error {
   constructor(
     readonly status: number,
@@ -529,6 +703,11 @@ export function App() {
   const [series, setSeries] = useState<SeriesPoint[]>([]);
   const [bucketMinutes, setBucketMinutes] = useState<1 | 15 | 60>(15);
   const [showBatteryOverlay, setShowBatteryOverlay] = useState(true);
+
+  const [scenarios, setScenarios] = useState<SyntheticScenarioOption[]>([...DEFAULT_SCENARIOS]);
+  const [selectedScenario, setSelectedScenario] =
+    useState<SyntheticScenarioOption["id"]>("demonstration");
+  const [creatingTest, setCreatingTest] = useState(false);
 
   const [eventPage, setEventPage] = useState(1);
   const [eventPageSize, setEventPageSize] = useState<PageSize>(10);
@@ -594,7 +773,7 @@ export function App() {
     setSeries(timeline.measurements);
   }
 
-  async function refreshWorkspace(bearerToken = token) {
+  async function refreshWorkspace(bearerToken = token, preferredRunId?: string) {
     const [sessionInfo, runsResponse] = await Promise.all([
       requestJson<SessionInfo>("/api/v1/session", bearerToken),
       requestJson<{ runs: SimulationRun[] }>("/api/v1/simulation-runs", bearerToken),
@@ -603,10 +782,27 @@ export function App() {
     setRuns(runsResponse.runs);
     setConnected(true);
 
-    const target = runsResponse.runs.find((run) => run.active === 1) ?? runsResponse.runs[0];
+    const scenariosFetch = requestJson<{ scenarios: SyntheticScenarioOption[] }>(
+      "/api/v1/synthetic-scenarios",
+      bearerToken,
+    )
+      .then((res) => {
+        if (res.scenarios?.length) setScenarios(res.scenarios);
+      })
+      .catch(() => {
+        // Keep default scenario definitions when unavailable
+      });
+
+    const target =
+      (preferredRunId
+        ? runsResponse.runs.find((run) => run.run_id === preferredRunId)
+        : undefined) ??
+      runsResponse.runs.find((run) => run.active === 1) ??
+      runsResponse.runs[0];
     if (target) {
-      await loadRun(target.run_id, bearerToken, bucketMinutes);
+      await Promise.all([loadRun(target.run_id, bearerToken, bucketMinutes), scenariosFetch]);
     } else {
+      await scenariosFetch;
       setSelectedRunId("");
       setSeries([]);
       setEventPage(1);
@@ -657,12 +853,41 @@ export function App() {
     setError(undefined);
     setStatusMessage(undefined);
     try {
-      await refreshWorkspace(token);
+      await refreshWorkspace(token, selectedRunId || undefined);
       setStatusMessage("Simülasyon verileri güncellendi.");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Veriler yenilenemedi.");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleRunSyntheticTest(event: FormEvent) {
+    event.preventDefault();
+    if (!token || creatingTest) return;
+    setCreatingTest(true);
+    setError(undefined);
+    setStatusMessage(undefined);
+    try {
+      const created = await requestJson<{
+        runId: string;
+        measurementCount: number;
+        eventCount: number;
+      }>("/api/v1/synthetic-runs", token, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scenario: selectedScenario,
+        }),
+      });
+      await refreshWorkspace(token, created.runId);
+      setStatusMessage(
+        `Yeni test oluşturuldu ve yüklendi (${created.measurementCount} ölçüm, ${created.eventCount} olay).`,
+      );
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Sentetik test oluşturulamadı.");
+    } finally {
+      setCreatingTest(false);
     }
   }
 
@@ -704,12 +929,28 @@ export function App() {
         : "deenergized"
       : undefined;
 
-  const socPercent =
-    measurement?.state_of_charge !== undefined
-      ? Math.max(0, Math.min(100, measurement.state_of_charge * 100))
+  const instantSocPercent =
+    measurement?.state_of_charge !== undefined &&
+    Number.isFinite(measurement.state_of_charge) &&
+    measurement.state_of_charge >= 0 &&
+    measurement.state_of_charge <= 1
+      ? measurement.state_of_charge * 100
       : undefined;
 
-  const batteryModeInfo = formatBatteryMode(measurement?.battery_mode);
+  const fallbackBatterySoc = useMemo(() => {
+    if (dashboard?.batterySoc || series.length === 0) return undefined;
+    return computeBatterySocSummary(
+      series.map((point) => ({
+        minute: point.minute,
+        valid: point.valid_count > 0 && point.state_of_charge !== null,
+        stateOfCharge: point.state_of_charge,
+        durationMinutes: bucketMinutes,
+      })),
+      { unit: "fraction", defaultIntervalMinutes: bucketMinutes },
+    );
+  }, [dashboard?.batterySoc, series, bucketMinutes]);
+
+  const effectiveBatterySoc = dashboard?.batterySoc ?? fallbackBatterySoc;
 
   const viewState: "disconnected" | "loading" | "error" | "empty" | "loaded" = !connected
     ? loading
@@ -722,6 +963,8 @@ export function App() {
       : runs.length === 0 || !activeRunMeta
         ? "empty"
         : "loaded";
+
+  const activeScenarioInfo = scenarios.find((item) => item.id === selectedScenario);
 
   return (
     <div className="app-shell">
@@ -758,7 +1001,7 @@ export function App() {
                 type="button"
                 className="btn-secondary"
                 onClick={() => void handleRefresh()}
-                disabled={loading}
+                disabled={loading || creatingTest}
               >
                 Yenile
               </button>
@@ -776,7 +1019,7 @@ export function App() {
                 type="button"
                 className="btn-danger-outline"
                 onClick={handleDisconnect}
-                disabled={loading}
+                disabled={loading || creatingTest}
               >
                 Bağlantıyı kes
               </button>
@@ -857,7 +1100,57 @@ export function App() {
             <h2>Sistemde henüz yüklü simülasyon verisi bulunmuyor</h2>
             <p>
               Yerel SQLite veritabanında görüntülenecek bir simülasyon çalıştırması kayıtlı değil.
+              Aşağıdaki alandan senaryo seçerek yeni bir test oluşturabilirsiniz.
             </p>
+          </section>
+        )}
+
+        {connected && (
+          <section className="card" aria-labelledby="new-test-title">
+            <div className="section-header-bar">
+              <div>
+                <span className="eyebrow-label">Simülasyon Yönetimi</span>
+                <h2 id="new-test-title">Yeni test oluştur</h2>
+              </div>
+            </div>
+
+            {!session?.canImport ? (
+              <div className="banner banner-warning">
+                Bu oturum salt okunur <strong>{session?.role}</strong> yetkisiyle açık. Yeni test
+                başlatmak için <code>operator</code> veya <code>admin</code> belirteci kullanın.
+              </div>
+            ) : (
+              <form onSubmit={(event) => void handleRunSyntheticTest(event)}>
+                <div className="test-form-grid">
+                  <label>
+                    Test senaryosu
+                    <select
+                      value={selectedScenario}
+                      onChange={(event) =>
+                        setSelectedScenario(event.target.value as SyntheticScenarioOption["id"])
+                      }
+                      disabled={creatingTest}
+                    >
+                      {scenarios.map((scenario) => (
+                        <option key={scenario.id} value={scenario.id}>
+                          {scenario.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="form-submit-cell">
+                    <button type="submit" disabled={creatingTest || loading}>
+                      {creatingTest ? "Test çalıştırılıyor…" : "Testi başlat"}
+                    </button>
+                  </div>
+                </div>
+                {activeScenarioInfo ? (
+                  <p className="scenario-note">
+                    <strong>Senaryo kapsamı:</strong> {activeScenarioInfo.description}
+                  </p>
+                ) : null}
+              </form>
+            )}
           </section>
         )}
 
@@ -1030,60 +1323,13 @@ export function App() {
             </section>
 
             <div className="two-col-equal">
-              <section id="battery-section" className="card" aria-labelledby="battery-title">
-                <div className="section-header-bar">
-                  <div>
-                    <h2 id="battery-title">Batarya yönetimi</h2>
-                    <p className="section-subtitle">Depolama doluluğu ve anlık çalışma modu</p>
-                  </div>
-                  <span className={`status-chip ${batteryModeInfo.tone}`}>
-                    {batteryModeInfo.label}
-                  </span>
-                </div>
-
-                <div>
-                  <div className="battery-hero">
-                    <div>
-                      <span className="hero-stat-label">Doluluk oranı (SOC)</span>
-                      <p className="hero-stat-value">
-                        {socPercent !== undefined ? formatNumber(socPercent, 1) : "—"}
-                        {socPercent !== undefined ? (
-                          <span className="hero-stat-unit">%</span>
-                        ) : null}
-                      </p>
-                    </div>
-                  </div>
-                  <progress
-                    className="soc-progress"
-                    value={socPercent ?? 0}
-                    max={100}
-                    aria-label="Batarya doluluk oranı"
-                  />
-                </div>
-
-                <div className="sub-details-grid">
-                  <div className="sub-detail-item">
-                    <span className="sub-detail-label">Batarya gücü</span>
-                    <strong className="sub-detail-value">
-                      {measurement?.battery_power_w !== undefined
-                        ? `${formatNumber(measurement.battery_power_w, 2)} W`
-                        : "—"}
-                    </strong>
-                    <span className="sub-detail-note">+ deşarj, − şarj</span>
-                  </div>
-                  <div className="sub-detail-item">
-                    <span className="sub-detail-label">Röle komutu</span>
-                    <strong className="sub-detail-value">
-                      {measurement?.relay_command === 1
-                        ? "1 (Enerji ver)"
-                        : measurement?.relay_command === 0
-                          ? "0 (Kes)"
-                          : "—"}
-                    </strong>
-                    <span className="sub-detail-note">Model kontrol sinyali</span>
-                  </div>
-                </div>
-              </section>
+              <BatteryManagementCard
+                socSummary={effectiveBatterySoc}
+                instantSocPercent={instantSocPercent}
+                batteryPowerW={measurement?.battery_power_w}
+                batteryMode={measurement?.battery_mode}
+                relayCommand={measurement?.relay_command}
+              />
 
               <section className="card" aria-labelledby="billing-title">
                 <div className="section-header-bar">

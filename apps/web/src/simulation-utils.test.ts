@@ -4,11 +4,18 @@ import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { App, PowerChart } from "./App.js";
+import {
+  App,
+  BatteryManagementCard,
+  DEFAULT_SCENARIOS,
+  formatTurkishPercent,
+  PowerChart,
+} from "./App.js";
 import {
   buildContinuousTariffSegments,
   buildTariffChartSeries,
   classifyTariffPeriod,
+  computeBatterySocSummary,
   formatApiErrorMessage,
   formatRunPrimaryTime,
   formatRunTimestamp,
@@ -19,6 +26,7 @@ import {
   tariffPeriodLabel,
   type SimulationEventItem,
   type SimulationRun,
+  type SocSampleInput,
   type TariffSeriesInputPoint,
 } from "./simulation-utils.js";
 
@@ -101,14 +109,20 @@ describe("HAN simulation formatting and pagination helpers", () => {
     expect(rateErr).toContain("Çok fazla istek");
   });
 
-  it("renders App cleanly without scenario switcher, date picker, inline styles, or removed sections", () => {
+  it("renders App cleanly with all test scenario options and without date picker, inline styles, or removed sections", () => {
+    expect(DEFAULT_SCENARIOS.map((s) => s.id)).toEqual([
+      "demonstration",
+      "overload_protection",
+      "grid_outage_voltage",
+      "normal_day",
+    ]);
+
     const html = renderToStaticMarkup(createElement(App));
     expect(html).toContain("Enerji ve Simülasyon Konsolu");
     expect(html).toContain("Yerel API oturumu açın");
     expect(html).toContain("HAN ekranı bağlantı bekliyor");
     expect(html).not.toContain('type="date"');
     expect(html).not.toContain("Simülasyon günü");
-    expect(html).not.toContain("Test senaryosu");
     expect(html).not.toContain("Görüntülenen senaryoyu seçin");
     expect(html).not.toContain("segmented-control");
     expect(html).not.toContain('style="');
@@ -351,5 +365,105 @@ describe("HAN simulation formatting and pagination helpers", () => {
     expect(stylesSource).toContain("--tariff-night-line: #494c99;");
     expect(stylesSource).toContain("--tariff-day-line: #946200;");
     expect(stylesSource).toContain("--tariff-peak-line: #b04430;");
+  });
+
+  it("matches the deterministic 1440-minute fixture for daily, Gece, Gündüz, and Puant SOC averages", () => {
+    const fixture: SocSampleInput[] = Array.from({ length: 1440 }, (_, minute) => {
+      let stateOfCharge = 0.8;
+      if (minute >= 360 && minute < 1020) stateOfCharge = 0.6;
+      else if (minute >= 1020 && minute < 1320) stateOfCharge = 0.4;
+      else if (minute >= 1320) stateOfCharge = 1.0;
+      return { minute, valid: true, stateOfCharge };
+    });
+
+    const summary = computeBatterySocSummary(fixture, { unit: "fraction" });
+    expect(summary.gece.averagePercent).toBeCloseTo(85.0, 10);
+    expect(summary.gunduz.averagePercent).toBeCloseTo(60.0, 10);
+    expect(summary.puant.averagePercent).toBeCloseTo(40.0, 10);
+    expect(summary.daily.averagePercent).toBeCloseTo(64.1666666667, 8);
+    expect(summary.isPartialDay).toBe(false);
+    expect(summary.totalValidMinutes).toBe(1440);
+
+    expect(formatTurkishPercent(summary.gece.averagePercent, 1)).toBe("%85,0");
+    expect(formatTurkishPercent(summary.gunduz.averagePercent, 1)).toBe("%60,0");
+    expect(formatTurkishPercent(summary.puant.averagePercent, 1)).toBe("%40,0");
+    expect(formatTurkishPercent(summary.daily.averagePercent, 1)).toBe("%64,2");
+    expect(formatTurkishPercent(null, 1)).toBe("—");
+
+    const cardHtml = renderToStaticMarkup(
+      createElement(BatteryManagementCard, {
+        socSummary: summary,
+        instantSocPercent: 100,
+        batteryPowerW: -1200,
+        batteryMode: 1,
+        relayCommand: 1,
+      }),
+    );
+    expect(cardHtml).toContain("Günlük ortalama doluluk (00:00–24:00)");
+    expect(cardHtml).toContain("Anlık doluluk (son ölçüm)");
+    expect(cardHtml).toContain("%64,2");
+    expect(cardHtml).toContain("%100,0");
+    expect(cardHtml).toContain("%85,0");
+    expect(cardHtml).toContain("%60,0");
+    expect(cardHtml).toContain("%40,0");
+    expect(cardHtml).toContain("22:00–06:00");
+    expect(cardHtml).toContain("06:00–17:00");
+    expect(cardHtml).toContain("17:00–22:00");
+    expect(cardHtml).toContain("Batarya gücü");
+    expect(cardHtml).toContain("Röle komutu");
+    expect(cardHtml).not.toContain('style="');
+  });
+
+  it("handles variable durations, boundary splits, 0%/100%, invalid/missing values, empty sets, and partial days", () => {
+    // Variable durations + interval crossing 06:00 boundary (350..370)
+    const boundaryCrossing: SocSampleInput[] = [
+      { minute: 350, durationMinutes: 20, stateOfCharge: 0.5 }, // 10 min gece + 10 min gunduz
+      { minute: 370, durationMinutes: 30, stateOfCharge: 0.9 }, // 30 min gunduz
+    ];
+    const crossed = computeBatterySocSummary(boundaryCrossing);
+    expect(crossed.gece.validMinutes).toBe(10);
+    expect(crossed.gece.averagePercent).toBeCloseTo(50, 10);
+    expect(crossed.gunduz.validMinutes).toBe(40);
+    // (10*50 + 30*90) / 40 = 3200 / 40 = 80
+    expect(crossed.gunduz.averagePercent).toBeCloseTo(80, 10);
+    expect(crossed.puant.averagePercent).toBeNull();
+    // (10*50 + 40*80?) wait total = (20*50 + 30*90)/50 = 3700/50 = 74
+    expect(crossed.daily.averagePercent).toBeCloseTo(74, 10);
+    expect(crossed.isPartialDay).toBe(true);
+
+    // Invalid, NaN, Infinity, out-of-range (-0.2, 1.2) excluded without silent clamping; real 0% and 100% preserved
+    const mixedValidity: SocSampleInput[] = [
+      { minute: 0, valid: true, stateOfCharge: 0 },
+      { minute: 1, valid: true, stateOfCharge: 1 },
+      { minute: 2, valid: false, stateOfCharge: 0.5 },
+      { minute: 3, valid: true, stateOfCharge: Number.NaN },
+      { minute: 4, valid: true, stateOfCharge: Number.POSITIVE_INFINITY },
+      { minute: 5, valid: true, stateOfCharge: -0.2 },
+      { minute: 6, valid: true, stateOfCharge: 1.2 },
+      { minute: 7, valid: true, stateOfCharge: null },
+    ];
+    const filtered = computeBatterySocSummary(mixedValidity);
+    expect(filtered.gece.validMinutes).toBe(2);
+    expect(filtered.gece.averagePercent).toBeCloseTo(50, 10);
+    expect(filtered.gunduz.averagePercent).toBeNull();
+    expect(filtered.puant.averagePercent).toBeNull();
+
+    // Empty dataset produces null averages and "—" in UI (never "%0")
+    const empty = computeBatterySocSummary([]);
+    expect(empty.daily.averagePercent).toBeNull();
+    expect(empty.gece.averagePercent).toBeNull();
+    expect(empty.isPartialDay).toBe(false);
+    const emptyCardHtml = renderToStaticMarkup(
+      createElement(BatteryManagementCard, {
+        socSummary: empty,
+        instantSocPercent: undefined,
+        batteryPowerW: undefined,
+        batteryMode: undefined,
+        relayCommand: undefined,
+      }),
+    );
+    expect(emptyCardHtml).not.toContain("%0");
+    expect(emptyCardHtml).toContain("Veri yok");
+    expect(emptyCardHtml).toContain("—");
   });
 });

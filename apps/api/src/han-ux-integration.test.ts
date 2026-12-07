@@ -106,7 +106,22 @@ describe("HAN UX & Simulation Management API", () => {
       { scenario: "demonstration", day: "2026-12-04", expectedEvents: 12 },
     ] as const;
 
+    const scenariosRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/synthetic-scenarios",
+      headers: { authorization: `Bearer ${viewerToken}` },
+    });
+    expect(scenariosRes.statusCode).toBe(200);
+    const scenariosList = scenariosRes.json<{ scenarios: Array<{ id: string }> }>().scenarios;
+    expect(scenariosList.map((item) => item.id)).toEqual([
+      "demonstration",
+      "overload_protection",
+      "grid_outage_voltage",
+      "normal_day",
+    ]);
+
     const createdRunIds: string[] = [];
+    const dailySocByRunId = new Map<string, number>();
     for (const item of scenarios) {
       const res = await app.inject({
         method: "POST",
@@ -133,6 +148,55 @@ describe("HAN UX & Simulation Management API", () => {
       expect(body.trustedPhysicalMeterData).toBe(false);
       expect(body.executedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+03:00$/);
       createdRunIds.push(body.runId);
+
+      // Verify dashboard + SOC averages update cleanly per runId and are immune to chart resolution
+      const dashRes = await app.inject({
+        method: "GET",
+        url: `/api/v1/dashboard?runId=${encodeURIComponent(body.runId)}`,
+        headers: { authorization: `Bearer ${viewerToken}` },
+      });
+      expect(dashRes.statusCode).toBe(200);
+      const dashBody = dashRes.json<{
+        run: { run_id: string };
+        batterySoc: {
+          daily: { averagePercent: number; validMinutes: number };
+          gece: { averagePercent: number; validMinutes: number };
+          gunduz: { averagePercent: number; validMinutes: number };
+          puant: { averagePercent: number; validMinutes: number };
+          isPartialDay: boolean;
+        };
+      }>();
+      expect(dashBody.run.run_id).toBe(body.runId);
+      // Warmup minutes k=0 and k=1 have valid=0 across generated full-day runs
+      expect(dashBody.batterySoc.daily.validMinutes).toBe(1438);
+      expect(dashBody.batterySoc.gece.validMinutes).toBe(478);
+      expect(dashBody.batterySoc.gunduz.validMinutes).toBe(660);
+      expect(dashBody.batterySoc.puant.validMinutes).toBe(300);
+      expect(dashBody.batterySoc.isPartialDay).toBe(true);
+      dailySocByRunId.set(body.runId, dashBody.batterySoc.daily.averagePercent);
+
+      for (const bucketMinutes of [1, 15, 60] as const) {
+        const seriesRes = await app.inject({
+          method: "GET",
+          url: `/api/v1/simulation-runs/${encodeURIComponent(body.runId)}/measurements?bucketMinutes=${bucketMinutes}`,
+          headers: { authorization: `Bearer ${viewerToken}` },
+        });
+        expect(seriesRes.statusCode).toBe(200);
+        expect(seriesRes.json<{ measurements: unknown[] }>().measurements.length).toBe(
+          1440 / bucketMinutes,
+        );
+      }
+
+      // Re-fetching dashboard after bucket switches retains the exact full-precision SOC average
+      const dashAfterRes = await app.inject({
+        method: "GET",
+        url: `/api/v1/dashboard?runId=${encodeURIComponent(body.runId)}`,
+        headers: { authorization: `Bearer ${viewerToken}` },
+      });
+      expect(
+        dashAfterRes.json<{ batterySoc: { daily: { averagePercent: number } } }>().batterySoc.daily
+          .averagePercent,
+      ).toBe(dailySocByRunId.get(body.runId));
     }
 
     // All 4 unique runs exist in DB
@@ -273,6 +337,9 @@ describe("HAN UX & Simulation Management API", () => {
     expect(appSource).not.toContain("Simülasyon günü");
     expect(appSource).not.toContain("Görüntülenen senaryoyu seçin");
     expect(appSource).not.toContain("segmented-control");
+    expect(appSource).toContain("Test senaryosu");
+    expect(appSource).toContain("Testi başlat");
+    expect(appSource).toContain("Günlük ortalama doluluk (00:00–24:00)");
     expect(appSource).toContain("Çalıştırma zamanı");
     expect(appSource).toContain("Kapsam (Ölçüm / Olay)");
     expect(appSource).toContain("Son ölçüm zamanı");

@@ -6,8 +6,12 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "noEmit": true,
+    "paths": {
+      "@akilli-sayac/contracts/tariff-soc": ["../../packages/contracts/dist/tariff-soc.d.ts"]
+    },
     "tsBuildInfoFile": "dist/.tsbuildinfo",
     "types": ["vite/client"]
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"],
+  "references": [{ "path": "../../packages/contracts" }]
 }

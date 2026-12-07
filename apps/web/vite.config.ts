@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+
+const webDir = dirname(fileURLToPath(import.meta.url));
 
 /**
  * Adds SHA-256 CSP hashes ONLY during `vite dev` (`apply: "serve"`) for inline
@@ -32,6 +36,14 @@ function devCspInlineScriptHashPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [react(), devCspInlineScriptHashPlugin()],
+  resolve: {
+    alias: {
+      "@akilli-sayac/contracts/tariff-soc": resolve(
+        webDir,
+        "../../packages/contracts/src/tariff-soc.ts",
+      ),
+    },
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,

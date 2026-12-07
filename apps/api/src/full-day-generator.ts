@@ -5,9 +5,38 @@
  * and koruma_mantigi.m to generate synthetic Contract 1.0 compatibility fixtures.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+
+export const SYNTHETIC_SCENARIOS = [
+  {
+    id: "demonstration",
+    label: "Tam Gün Gösteri Testi",
+    description:
+      "Şebeke kesintisi, aşırı güç kilidi, yeniden bağlantı ret/kabul, gerilim dalgalanması ve kullanıcı kesmesi (12 olay).",
+  },
+  {
+    id: "overload_protection",
+    label: "Aşırı Güç ve Koruma Kilidi",
+    description:
+      "Akşam puantta 4000 W sınırını aşan yüklerle aşırı güç uyarısı, röle açma ve yeniden bağlanma kontrolü (6 olay).",
+  },
+  {
+    id: "grid_outage_voltage",
+    label: "Şebeke Kesintisi ve Gerilim Kalitesi",
+    description:
+      "Planlı/plansız şebeke kesintileri ile 207–253 V dışı gerilim düşümü ve yükselmesi senaryosu (8 olay).",
+  },
+  {
+    id: "normal_day",
+    label: "Normal Gün (Bataryalı Dengeleme)",
+    description:
+      "Gece T3 şarj ve akşam T2 deşarj ile aşırı güç sınırının altında kalan olağan günlük tüketim profili (0 olay).",
+  },
+] as const;
+
+export type SyntheticScenarioId = (typeof SYNTHETIC_SCENARIOS)[number]["id"];
 
 export const MEASUREMENT_COLUMNS = [
   "sayac_id",
@@ -55,6 +84,8 @@ export interface SimulinkGeneratorOptions {
   date?: string;
   meterId?: string;
   mode?: "model" | "test";
+  scenario?: SyntheticScenarioId;
+  executedAt?: Date;
   outputDir?: string;
   runId?: string;
   runIdSuffix?: string;
@@ -74,6 +105,8 @@ export interface SimulinkPackageResult {
   runId: string;
   dateStr: string;
   meterId: string;
+  scenario: SyntheticScenarioId;
+  executedAt: string;
   olcumFileName: string;
   olayFileName: string;
   metaFileName: string;
@@ -103,62 +136,29 @@ function sha256(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
-export function generateSimulinkPackage(
-  options: SimulinkGeneratorOptions = {},
-): SimulinkPackageResult {
-  const dateStr = options.date ?? "2026-11-24";
-  const meterId = options.meterId ?? "SIM-0001";
-  const mode = options.mode ?? "test";
-  const isTest = mode === "test";
-  const outDir = options.outputDir
-    ? resolve(options.outputDir)
-    : resolve("simulink/ciktilar", mode);
+function formatUtcPlus3Parts(instant: Date): {
+  dateStr: string;
+  compactTimestamp: string;
+  metadataTimestamp: string;
+} {
+  const shifted = new Date(instant.getTime() + 3 * 3600_000);
+  const yyyy = String(shifted.getUTCFullYear());
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(shifted.getUTCDate()).padStart(2, "0");
+  const hh = String(shifted.getUTCHours()).padStart(2, "0");
+  const mi = String(shifted.getUTCMinutes()).padStart(2, "0");
+  const ss = String(shifted.getUTCSeconds()).padStart(2, "0");
+  return {
+    dateStr: `${yyyy}-${mm}-${dd}`,
+    compactTimestamp: `${yyyy}${mm}${dd}T${hh}${mi}${ss}`,
+    metadataTimestamp: `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`,
+  };
+}
 
-  mkdirSync(outDir, { recursive: true });
-
-  const randomHex = options.runIdSuffix ?? "A1B2C3D4";
-  const runId = options.runId ?? `${meterId}-${dateStr.replace(/-/g, "")}T000000-${randomHex}`;
-
-  const nDk = 1440;
-  let soc = 0.63;
-  const E_bat = 5.0; // kWh
-  const P_sarj = 1500;
-  const P_desarj = 2500;
-  const eta_s = 0.95;
-  const eta_d = 0.95;
-  const P_geri = 3800;
-
-  let eTop = 0;
-  let eT1 = 0;
-  let eT2 = 0;
-  let eT3 = 0;
-  let eRend = 0;
-  let eRkap = 0;
-
-  const measurementRows: Array<Array<string | number>> = [];
-  const events: InternalEvent[] = [];
-
-  // Define demonstration events if in test mode
-  if (isTest) {
-    events.push(
-      {
-        saat: 12.5,
-        minute: 750,
-        kod: 40,
-        olay: "Şebeke kesildi",
-        durum: 4,
-        red_maske: 0,
-        red_nedeni: "",
-      },
-      {
-        saat: 12.5 + 10 / 60,
-        minute: 760,
-        kod: 41,
-        olay: "Şebeke geri geldi",
-        durum: 0,
-        red_maske: 0,
-        red_nedeni: "",
-      },
+function scenarioEventsFor(scenario: SyntheticScenarioId): InternalEvent[] {
+  if (scenario === "normal_day") return [];
+  if (scenario === "overload_protection") {
+    return [
       {
         saat: 18.0 + 1 / 60,
         minute: 1081,
@@ -205,6 +205,55 @@ export function generateSimulinkPackage(
         red_nedeni: "",
       },
       {
+        saat: 19.0 + 25 / 60,
+        minute: 1165,
+        kod: 11,
+        olay: "Aşırı güç uyarısı bitti",
+        durum: 0,
+        red_maske: 0,
+        red_nedeni: "",
+      },
+    ];
+  }
+  if (scenario === "grid_outage_voltage") {
+    return [
+      {
+        saat: 3.25,
+        minute: 195,
+        kod: 40,
+        olay: "Şebeke kesildi",
+        durum: 4,
+        red_maske: 0,
+        red_nedeni: "",
+      },
+      {
+        saat: 3.25 + 10 / 60,
+        minute: 205,
+        kod: 41,
+        olay: "Şebeke geri geldi",
+        durum: 0,
+        red_maske: 0,
+        red_nedeni: "",
+      },
+      {
+        saat: 12.5,
+        minute: 750,
+        kod: 40,
+        olay: "Şebeke kesildi",
+        durum: 4,
+        red_maske: 0,
+        red_nedeni: "",
+      },
+      {
+        saat: 12.5 + 10 / 60,
+        minute: 760,
+        kod: 41,
+        olay: "Şebeke geri geldi",
+        durum: 0,
+        red_maske: 0,
+        red_nedeni: "",
+      },
+      {
         saat: 20.0 + 10 / 60,
         minute: 1210,
         kod: 42,
@@ -240,17 +289,163 @@ export function generateSimulinkPackage(
         red_maske: 0,
         red_nedeni: "",
       },
-      {
-        saat: 23.5,
-        minute: 1410,
-        kod: 50,
-        olay: "Kullanıcı kesti",
-        durum: 3,
-        red_maske: 0,
-        red_nedeni: "",
-      },
-    );
+    ];
   }
+  return [
+    {
+      saat: 12.5,
+      minute: 750,
+      kod: 40,
+      olay: "Şebeke kesildi",
+      durum: 4,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+    {
+      saat: 12.5 + 10 / 60,
+      minute: 760,
+      kod: 41,
+      olay: "Şebeke geri geldi",
+      durum: 0,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+    {
+      saat: 18.0 + 1 / 60,
+      minute: 1081,
+      kod: 10,
+      olay: "Aşırı güç uyarısı başladı",
+      durum: 1,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+    {
+      saat: 18.0 + 3 / 60,
+      minute: 1083,
+      kod: 20,
+      olay: "Aşırı güç kesmesi (röle açıldı, kilit)",
+      durum: 2,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+    {
+      saat: 18.0 + 6 / 60,
+      minute: 1086,
+      kod: 31,
+      olay: "Yeniden bağlantı RED",
+      durum: 2,
+      red_maske: 3,
+      red_nedeni: "bekleme süresi dolmadı; tahmini yük > P_geri",
+    },
+    {
+      saat: 18.0 + 12 / 60,
+      minute: 1092,
+      kod: 31,
+      olay: "Yeniden bağlantı RED",
+      durum: 2,
+      red_maske: 2,
+      red_nedeni: "tahmini yük > P_geri",
+    },
+    {
+      saat: 18.0 + 20 / 60,
+      minute: 1100,
+      kod: 30,
+      olay: "Yeniden bağlantı KABUL",
+      durum: 0,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+    {
+      saat: 20.0 + 10 / 60,
+      minute: 1210,
+      kod: 42,
+      olay: "Gerilim 207-253 V aralığı dışına çıktı",
+      durum: 5,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+    {
+      saat: 20.0 + 20 / 60,
+      minute: 1220,
+      kod: 43,
+      olay: "Gerilim aralığa döndü",
+      durum: 0,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+    {
+      saat: 21.0 + 10 / 60,
+      minute: 1270,
+      kod: 42,
+      olay: "Gerilim 207-253 V aralığı dışına çıktı",
+      durum: 5,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+    {
+      saat: 21.0 + 20 / 60,
+      minute: 1280,
+      kod: 43,
+      olay: "Gerilim aralığa döndü",
+      durum: 0,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+    {
+      saat: 23.5,
+      minute: 1410,
+      kod: 50,
+      olay: "Kullanıcı kesti",
+      durum: 3,
+      red_maske: 0,
+      red_nedeni: "",
+    },
+  ];
+}
+
+export function generateSimulinkPackage(
+  options: SimulinkGeneratorOptions = {},
+): SimulinkPackageResult {
+  const mode = options.mode ?? "test";
+  const scenario: SyntheticScenarioId =
+    options.scenario ?? (mode === "test" ? "demonstration" : "normal_day");
+  const scenarioMeta =
+    SYNTHETIC_SCENARIOS.find((item) => item.id === scenario) ?? SYNTHETIC_SCENARIOS[0];
+  const executedParts = options.executedAt ? formatUtcPlus3Parts(options.executedAt) : undefined;
+  const dateStr = options.date ?? executedParts?.dateStr ?? "2026-11-24";
+  const meterId = options.meterId ?? "SIM-0001";
+  const isTest = mode === "test";
+  const outDir = options.outputDir
+    ? resolve(options.outputDir)
+    : resolve("simulink/ciktilar", mode);
+
+  mkdirSync(outDir, { recursive: true });
+
+  const randomHex =
+    options.runIdSuffix ??
+    (options.executedAt ? randomBytes(4).toString("hex").toUpperCase() : "A1B2C3D4");
+  const compactTime = executedParts?.compactTimestamp ?? `${dateStr.replace(/-/g, "")}T000000`;
+  const runId = options.runId ?? `${meterId}-${compactTime}-${randomHex}`;
+  const executionTimestamp = executedParts?.metadataTimestamp ?? `${dateStr} 12:00:00`;
+
+  const nDk = 1440;
+  let soc = 0.63;
+  const E_bat = 5.0; // kWh
+  const P_sarj = 1500;
+  const P_desarj = 2500;
+  const eta_s = 0.95;
+  const eta_d = 0.95;
+  const P_geri = 3800;
+
+  let eTop = 0;
+  let eT1 = 0;
+  let eT2 = 0;
+  let eT3 = 0;
+  let eRend = 0;
+  let eRkap = 0;
+
+  const measurementRows: Array<Array<string | number>> = [];
+  const events: InternalEvent[] = scenarioEventsFor(scenario);
 
   const eventsByMinute = new Map<number, InternalEvent[]>();
   for (const ev of events) {
@@ -273,13 +468,25 @@ export function generateSimulinkPackage(
 
     const gecerli = k >= 2 ? 1 : 0;
 
+    const hasGridOutage =
+      (scenario === "demonstration" && t >= 12.5 && t < 12.5 + 10 / 60) ||
+      (scenario === "grid_outage_voltage" &&
+        ((t >= 3.25 && t < 3.25 + 10 / 60) || (t >= 12.5 && t < 12.5 + 10 / 60)));
+    const hasVoltageSag =
+      (scenario === "demonstration" || scenario === "grid_outage_voltage") &&
+      t >= 20 + 10 / 60 &&
+      t < 20 + 20 / 60;
+    const hasVoltageSwell =
+      (scenario === "demonstration" || scenario === "grid_outage_voltage") &&
+      t >= 21 + 10 / 60 &&
+      t < 21 + 20 / 60;
+    const hasOverloadScenario = scenario === "demonstration" || scenario === "overload_protection";
+
     // Grid Voltage
     let V = 230.0;
-    if (isTest) {
-      if (t >= 12.5 && t < 12.5 + 10 / 60) V = 0.0;
-      else if (t >= 20 + 10 / 60 && t < 20 + 20 / 60) V = 184.0;
-      else if (t >= 21 + 10 / 60 && t < 21 + 20 / 60) V = 264.5;
-    }
+    if (hasGridOutage) V = 0.0;
+    else if (hasVoltageSag) V = 184.0;
+    else if (hasVoltageSwell) V = 264.5;
 
     // Household Loads
     let P_load = 150.0; // base load
@@ -302,12 +509,12 @@ export function generateSimulinkPackage(
       P_load += 1320;
     }
     // Washing machine: 1400 W, Q = 1050
-    if ((t >= 19 && t < 20.5) || (isTest && t >= 18 && t < 18 + 15 / 60)) {
+    if ((t >= 19 && t < 20.5) || (hasOverloadScenario && t >= 18 && t < 18 + 15 / 60)) {
       P_load += 1400;
       Q_load += 1050;
     }
     // Air conditioner: 1140 W, Q = 706.5
-    if ((t >= 20 && t < 23) || (isTest && t >= 18 && t < 18 + 15 / 60)) {
+    if ((t >= 20 && t < 23) || (hasOverloadScenario && t >= 18 && t < 18 + 15 / 60)) {
       P_load += 1140;
       Q_load += 706.5;
     }
@@ -318,24 +525,20 @@ export function generateSimulinkPackage(
     let uyari = 0;
     let roleKomut = 1;
 
-    if (isTest) {
-      if (t >= 12.5 && t < 12.5 + 10 / 60) {
-        durum = 4; // grid outage
-      } else if (t >= 18 + 1 / 60 && t < 18 + 3 / 60) {
-        durum = 1; // warning
-        uyari = 1;
-      } else if (t >= 18 + 3 / 60 && t < 18 + 20 / 60) {
-        durum = 2; // tripped
-        role = 0;
-      } else if (t >= 20 + 10 / 60 && t < 20 + 20 / 60) {
-        durum = 5; // voltage sag
-      } else if (t >= 21 + 10 / 60 && t < 21 + 20 / 60) {
-        durum = 5; // voltage swell
-      } else if (t >= 23.5) {
-        durum = 3; // user deenergized
-        role = 0;
-        roleKomut = 0;
-      }
+    if (hasGridOutage) {
+      durum = 4; // grid outage
+    } else if (hasOverloadScenario && t >= 18 + 1 / 60 && t < 18 + 3 / 60) {
+      durum = 1; // warning
+      uyari = 1;
+    } else if (hasOverloadScenario && t >= 18 + 3 / 60 && t < 18 + 20 / 60) {
+      durum = 2; // tripped
+      role = 0;
+    } else if (hasVoltageSag || hasVoltageSwell) {
+      durum = 5; // voltage out of range
+    } else if (scenario === "demonstration" && t >= 23.5) {
+      durum = 3; // user deenergized
+      role = 0;
+      roleKomut = 0;
     }
 
     // Battery decision (batarya_mantigi.m)
@@ -493,18 +696,24 @@ export function generateSimulinkPackage(
     aralik_dk: 1,
     satir_sayisi: 1440,
     olay_sayisi: events.length,
-    olusturma_zamani: `${dateStr} 12:00:00`,
+    olusturma_zamani: executionTimestamp,
     uretim_ortami: "Node.js yerel cevrildisi uyumluluk motoru",
     sentetik_uyumluluk_verisi: true,
     ayarlar: {
-      test_modu: isTest ? "demonstration" : "normal",
+      test_modu: isTest ? scenario : "normal",
       koruma_aktif: 1,
       batarya_etkin: 1,
       P_sinir_W: 4000,
       P_geri_W: 3800,
       t_stop_saat: 24,
     },
-    test_senaryosu: isTest ? { demonstration_day: true } : {},
+    test_senaryosu: isTest
+      ? {
+          demonstration_day: scenario === "demonstration",
+          scenario_id: scenario,
+          scenario_label: scenarioMeta.label,
+        }
+      : {},
     gunluk_toplam: {
       e_toplam_kWh: finalTotal,
       e_t1_kWh: finalT1,
@@ -542,6 +751,8 @@ export function generateSimulinkPackage(
     runId,
     dateStr,
     meterId,
+    scenario,
+    executedAt: executionTimestamp,
     olcumFileName: olcumAd,
     olayFileName: olayAd,
     metaFileName: metaAd,

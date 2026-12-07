@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
 import { ZodError, z } from "zod";
@@ -14,10 +16,13 @@ import {
 } from "@akilli-sayac/contracts";
 import {
   evaluateControlCommand,
+  hasPermission,
   type LocalTokenAuth,
   verifyAmiEnvelope,
 } from "@akilli-sayac/security";
-import type { MeterDatabase } from "./database.js";
+import { extractRunMetadataSummary, type MeterDatabase } from "./database.js";
+import { readLimitedImportFile } from "./file-import.js";
+import { generateSimulinkPackage, SYNTHETIC_SCENARIOS } from "./full-day-generator.js";
 import { installHttpSecurity, requirePermission } from "./http-security.js";
 import { loadSimulinkImportPackage, SimulinkImportError } from "./simulink-import.js";
 import { FileRelaySimulatorAdapter, type SimulatorAdapter } from "./simulator-adapter.js";
@@ -108,6 +113,105 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   });
 
   app.get("/health", () => ({ status: "ok", service: "Akıllı Sayaç API" }));
+
+  let syntheticRunInFlight = false;
+
+  app.get("/api/v1/session", { preHandler: requirePermission("meter:read") }, (request, reply) => {
+    if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+    return reply.code(200).send({
+      authenticated: true,
+      actorId: request.actor.actorId,
+      role: request.actor.role,
+      canImport: hasPermission(request.actor, "ami:import"),
+      canControlRelay: hasPermission(request.actor, "relay:control"),
+    });
+  });
+
+  app.get("/api/v1/synthetic-scenarios", { preHandler: requirePermission("meter:read") }, () => ({
+    scenarios: SYNTHETIC_SCENARIOS,
+  }));
+
+  app.post(
+    "/api/v1/synthetic-runs",
+    { preHandler: requirePermission("ami:import") },
+    (request, reply) => {
+      if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+      if (syntheticRunInFlight) {
+        return reply.code(409).send({
+          error: "OPERATION_IN_PROGRESS",
+          message: "Başka bir sentetik test oluşturma işlemi devam ediyor",
+        });
+      }
+      const body = z
+        .object({
+          scenario: z.enum([
+            "demonstration",
+            "overload_protection",
+            "grid_outage_voltage",
+            "normal_day",
+          ]),
+          day: z
+            .string()
+            .regex(/^\d{4}-\d{2}-\d{2}$/)
+            .refine((value) => {
+              const parsed = new Date(`${value}T00:00:00Z`);
+              return Number.isFinite(parsed.getTime()) && parsed.toISOString().startsWith(value);
+            }, "Geçerli bir takvim günü (YYYY-AA-GG) giriniz")
+            .optional(),
+        })
+        .strict()
+        .parse(request.body);
+
+      syntheticRunInFlight = true;
+      const tempDir = mkdtempSync(join(tmpdir(), "akilli-sayac-synth-"));
+      try {
+        const executedAt = new Date();
+        const generated = generateSimulinkPackage({
+          ...(body.day ? { date: body.day } : {}),
+          meterId: options.expectedMeterId,
+          mode: "test",
+          scenario: body.scenario,
+          executedAt,
+          outputDir: tempDir,
+        });
+        const imported = loadSimulinkImportPackage(
+          tempDir,
+          generated.metaFileName,
+          options.expectedMeterId,
+        );
+        const result = options.database.ingestSimulinkPackage(imported, request.actor.actorId);
+        if (!result.inserted) {
+          return reply.code(409).send({
+            error: "RUN_ALREADY_IMPORTED",
+            message: "Bu çalıştırma kimliği zaten kayıtlı",
+            runId: result.runId,
+          });
+        }
+        const summary = extractRunMetadataSummary({
+          source: imported.metadata.kaynak,
+          data_type: imported.metadata.veri_turu,
+          is_fixture: 0,
+          timezone: imported.metadata.saat_dilimi,
+          metadata_filename: imported.metadataFileName,
+          metadata_json: imported.metadataJson,
+        });
+        return reply.code(201).send({
+          created: true,
+          runId: result.runId,
+          scenario: generated.scenario,
+          executedAt: summary.executed_at,
+          measurementCount: result.measurements,
+          eventCount: result.events,
+          dataSource: imported.metadata.kaynak,
+          sourceKind: summary.source_kind,
+          trustedPhysicalMeterData: false,
+        });
+      } finally {
+        syntheticRunInFlight = false;
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   app.get("/api/v1/dashboard", { preHandler: requirePermission("meter:read") }, (request) => {
     adapter.syncResponses?.(options.database);
@@ -215,6 +319,80 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     },
   );
 
+  app.get("/api/v1/ami/import-files", { preHandler: requirePermission("ami:import") }, () => {
+    if (!existsSync(importDirectory)) return { files: [] };
+    const entries = readdirSync(importDirectory, { withFileTypes: true });
+    const candidates = entries
+      .filter(
+        (entry) =>
+          entry.isFile() &&
+          (/^meta_\d{4}-\d{2}-\d{2}(?:_TEST)?\.json$/.test(entry.name) ||
+            /^ornek_[a-zA-Z0-9_]+_meta_TEST\.json$/.test(entry.name)),
+      )
+      .map((entry) => entry.name)
+      .sort()
+      .reverse();
+
+    const files = candidates.map((fileName) => {
+      try {
+        const loaded = readLimitedImportFile(importDirectory, fileName, {
+          maxBytes: 512 * 1024,
+        });
+        const parsed = JSON.parse(loaded.contents) as Record<string, unknown>;
+        const runId = typeof parsed.run_id === "string" ? parsed.run_id : null;
+        const day = typeof parsed.gun === "string" ? parsed.gun : null;
+        const dataType =
+          parsed.veri_turu === "model" || parsed.veri_turu === "test" ? parsed.veri_turu : null;
+        const source = typeof parsed.kaynak === "string" ? parsed.kaynak : "";
+        const timezone = typeof parsed.saat_dilimi === "string" ? parsed.saat_dilimi : "+03:00";
+        const isFixture = parsed.ornek !== undefined;
+        const measurementCount =
+          typeof parsed.satir_sayisi === "number" ? parsed.satir_sayisi : null;
+        const eventCount = typeof parsed.olay_sayisi === "number" ? parsed.olay_sayisi : null;
+        const summary = extractRunMetadataSummary({
+          source,
+          data_type: dataType,
+          is_fixture: isFixture ? 1 : 0,
+          timezone,
+          metadata_filename: fileName,
+          metadata_json: loaded.contents,
+        });
+        return {
+          fileName,
+          readable: true,
+          runId,
+          day,
+          dataType,
+          isFixture,
+          measurementCount,
+          eventCount,
+          source,
+          sourceKind: summary.source_kind,
+          matlabVersion: summary.matlab_version,
+          executedAt: summary.executed_at,
+          alreadyImported: runId ? options.database.hasSimulationRun(runId) : false,
+        };
+      } catch {
+        return {
+          fileName,
+          readable: false,
+          runId: null,
+          day: null,
+          dataType: null,
+          isFixture: false,
+          measurementCount: null,
+          eventCount: null,
+          source: "",
+          sourceKind: "unknown" as const,
+          matlabVersion: null,
+          executedAt: null,
+          alreadyImported: false,
+        };
+      }
+    });
+    return { files };
+  });
+
   app.post(
     "/api/v1/ami/import-file",
     { preHandler: requirePermission("ami:import") },
@@ -238,12 +416,21 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
             runId: result.runId,
           });
         }
+        const summary = extractRunMetadataSummary({
+          source: imported.metadata.kaynak,
+          data_type: imported.metadata.veri_turu,
+          is_fixture: imported.fixture ? 1 : 0,
+          timezone: imported.metadata.saat_dilimi,
+          metadata_filename: imported.metadataFileName,
+          metadata_json: imported.metadataJson,
+        });
         return reply.code(201).send({
           imported: true,
           runId: result.runId,
           measurementCount: result.measurements,
           eventCount: result.events,
           dataSource: imported.metadata.kaynak,
+          sourceKind: summary.source_kind,
           trustedPhysicalMeterData: false,
         });
       } catch (error) {

@@ -64,6 +64,98 @@ export interface DashboardSnapshot {
   billing?: Record<string, unknown>;
 }
 
+export interface SimulationRunMetadataSummary {
+  executed_at: string | null;
+  source_kind: "matlab" | "synthetic" | "unknown";
+  matlab_version: string | null;
+  scenario_id: string | null;
+  scenario_label: string | null;
+}
+
+function parseExecutionTimestamp(raw: unknown, timezone: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+    const normalized = `${trimmed.replace(" ", "T")}${timezone}`;
+    return Number.isFinite(Date.parse(normalized)) ? normalized : null;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
+    return Number.isFinite(Date.parse(trimmed)) ? trimmed : null;
+  }
+  return null;
+}
+
+export function extractRunMetadataSummary(row: {
+  source?: unknown;
+  data_type?: unknown;
+  is_fixture?: unknown;
+  timezone?: unknown;
+  metadata_filename?: unknown;
+  metadata_json?: unknown;
+}): SimulationRunMetadataSummary {
+  let metadata: Record<string, unknown> = {};
+  if (typeof row.metadata_json === "string" && row.metadata_json.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(row.metadata_json) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        metadata = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Malformed metadata JSON should not break listing
+    }
+  }
+  const source = typeof row.source === "string" ? row.source : "";
+  const timezone = typeof row.timezone === "string" && row.timezone ? row.timezone : "+03:00";
+  const uretimOrtami = typeof metadata.uretim_ortami === "string" ? metadata.uretim_ortami : "";
+  const matlabVersion =
+    typeof metadata.matlab_surumu === "string" && metadata.matlab_surumu.trim().length > 0
+      ? metadata.matlab_surumu.trim()
+      : null;
+
+  const isSynthetic =
+    metadata.sentetik_uyumluluk_verisi === true ||
+    source.toLowerCase().includes("sentetik") ||
+    uretimOrtami.toLowerCase().includes("node.js");
+  const isMatlab =
+    !isSynthetic &&
+    (matlabVersion !== null ||
+      (source.includes("Simulink simülasyonu") && !source.toLowerCase().includes("sentetik")));
+
+  const sourceKind: SimulationRunMetadataSummary["source_kind"] = isSynthetic
+    ? "synthetic"
+    : isMatlab
+      ? "matlab"
+      : "unknown";
+
+  const testScenario =
+    metadata.test_senaryosu &&
+    typeof metadata.test_senaryosu === "object" &&
+    !Array.isArray(metadata.test_senaryosu)
+      ? (metadata.test_senaryosu as Record<string, unknown>)
+      : undefined;
+  const scenarioId =
+    typeof testScenario?.scenario_id === "string" ? testScenario.scenario_id : null;
+  let scenarioLabel =
+    typeof testScenario?.scenario_label === "string" ? testScenario.scenario_label : null;
+  if (!scenarioLabel) {
+    const fileName = typeof row.metadata_filename === "string" ? row.metadata_filename : "";
+    if (fileName.startsWith("ornek_asiri_guc")) scenarioLabel = "Örnek kesit (Aşırı güç)";
+    else if (fileName.startsWith("ornek_kesinti")) scenarioLabel = "Örnek kesit (Kesinti)";
+    else if (Number(row.is_fixture) === 1) scenarioLabel = "Örnek kesit (Fixture)";
+    else if (testScenario?.demonstration_day === true) scenarioLabel = "Tam Gün Gösteri Testi";
+    else if (row.data_type === "model") scenarioLabel = "Normal Gün Modeli";
+    else if (row.data_type === "test") scenarioLabel = "Test Senaryosu";
+  }
+
+  return {
+    executed_at: parseExecutionTimestamp(metadata.olusturma_zamani, timezone),
+    source_kind: sourceKind,
+    matlab_version: matlabVersion,
+    scenario_id: scenarioId,
+    scenario_label: scenarioLabel,
+  };
+}
+
 export interface SimulationImportResult {
   inserted: boolean;
   runId: string;
@@ -656,18 +748,58 @@ export class MeterDatabase {
     });
   }
 
+  hasSimulationRun(runId: string): boolean {
+    const row = this.#database
+      .prepare("SELECT run_id FROM simulation_runs WHERE run_id = ?")
+      .get(runId);
+    return Boolean(row);
+  }
+
   listSimulationRuns(meterId: string): Array<Record<string, unknown>> {
-    return this.#database
+    const rows = this.#database
       .prepare(
         `SELECT r.run_id, r.meter_id, r.schema_version, r.data_type, r.is_fixture,
-                r.day, r.measurement_count, r.event_count, r.source, r.trusted_source,
+                r.day, r.timezone, r.measurement_count, r.event_count, r.source, r.trusted_source,
+                r.metadata_filename, r.measurement_sha256, r.events_sha256, r.metadata_json,
                 r.imported_at, CASE WHEN a.run_id = r.run_id THEN 1 ELSE 0 END AS active
          FROM simulation_runs r
          LEFT JOIN active_simulation_runs a ON a.meter_id = r.meter_id
          WHERE r.meter_id = ?
          ORDER BY r.day DESC, r.imported_at DESC`,
       )
-      .all(meterId);
+      .all(meterId) as Array<Record<string, unknown>>;
+
+    return rows
+      .map((row): Record<string, unknown> => {
+        const summary = extractRunMetadataSummary(row);
+        const rest: Record<string, unknown> = { ...row };
+        delete rest.metadata_json;
+        return {
+          ...rest,
+          ...summary,
+        };
+      })
+      .sort((left, right) => {
+        const asText = (value: unknown, fallback = ""): string =>
+          typeof value === "string" ? value : fallback;
+        const leftExecuted =
+          typeof left.executed_at === "string"
+            ? Date.parse(left.executed_at)
+            : Date.parse(`${asText(left.day)}T00:00:00${asText(left.timezone, "+03:00")}`);
+        const rightExecuted =
+          typeof right.executed_at === "string"
+            ? Date.parse(right.executed_at)
+            : Date.parse(`${asText(right.day)}T00:00:00${asText(right.timezone, "+03:00")}`);
+        if (Number.isFinite(leftExecuted) && Number.isFinite(rightExecuted)) {
+          if (rightExecuted !== leftExecuted) return rightExecuted - leftExecuted;
+        }
+        const leftImported = Date.parse(asText(left.imported_at));
+        const rightImported = Date.parse(asText(right.imported_at));
+        if (Number.isFinite(leftImported) && Number.isFinite(rightImported)) {
+          if (rightImported !== leftImported) return rightImported - leftImported;
+        }
+        return asText(right.run_id).localeCompare(asText(left.run_id));
+      });
   }
 
   selectSimulationRun(meterId: string, runId: string, actorId: string): boolean {
@@ -836,7 +968,10 @@ export class MeterDatabase {
           )
           .get(meterId);
     if (selectedRun) {
-      const run = selectedRun as Record<string, unknown>;
+      const rawRun = selectedRun as Record<string, unknown>;
+      const summary = extractRunMetadataSummary(rawRun);
+      const run: Record<string, unknown> = { ...rawRun, ...summary };
+      delete run.metadata_json;
       const runId = String(run.run_id);
       const measurement = this.#database
         .prepare(
@@ -849,7 +984,10 @@ export class MeterDatabase {
         .get(runId) as Record<string, unknown> | undefined;
       const events = this.#database
         .prepare(
-          "SELECT * FROM simulation_events WHERE run_id = ? ORDER BY occurred_at DESC LIMIT 100",
+          `SELECT * FROM simulation_events
+           WHERE run_id = ?
+           ORDER BY occurred_at DESC, decimal_hour DESC, event_code DESC, id ASC
+           LIMIT 1000`,
         )
         .all(runId) as Array<Record<string, unknown>>;
       const billingRow = this.#database

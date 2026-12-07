@@ -119,9 +119,11 @@ function todayInUtcPlus3(): string {
 }
 
 function formatNumber(value: number | undefined | null, digits = 2): string | undefined {
-  return value === undefined || value === null || !Number.isFinite(value)
-    ? undefined
-    : value.toFixed(digits);
+  if (value === undefined || value === null || !Number.isFinite(value)) return undefined;
+  return new Intl.NumberFormat("tr-TR", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(value);
 }
 
 function formatMoney(microlira: number | undefined): string | undefined {
@@ -132,13 +134,19 @@ function formatMoney(microlira: number | undefined): string | undefined {
       );
 }
 
-function formatBatteryMode(mode: number | undefined): string | undefined {
-  return mode === 1 ? "Şarj" : mode === 2 ? "Deşarj" : mode === 0 ? "Bekleme" : undefined;
+function formatBatteryMode(mode: number | undefined): {
+  label: string;
+  tone: "brand" | "success" | "neutral";
+} {
+  if (mode === 1) return { label: "Şarj Oluyor", tone: "brand" };
+  if (mode === 2) return { label: "Deşarj (Evi Besliyor)", tone: "success" };
+  if (mode === 0) return { label: "Beklemede", tone: "neutral" };
+  return { label: "Bilinmiyor", tone: "neutral" };
 }
 
 function formatRelayState(state: string | undefined): string {
-  if (state === "energized") return "Enerjili (Kapalı)";
-  if (state === "deenergized") return "Kesik (Açık)";
+  if (state === "energized") return "Enerjili";
+  if (state === "deenergized") return "Kesik";
   return state ?? "Bilinmiyor";
 }
 
@@ -148,21 +156,30 @@ function formatGridState(state: string | undefined): string {
   return state ?? "Bilinmiyor";
 }
 
-interface MetricProps {
-  label: string;
-  value: number | string | undefined;
-  unit?: string | undefined;
-  note?: string | undefined;
+function eventSeverityTone(code: number | undefined): "danger" | "warning" | "success" | "neutral" {
+  if (code === 20 || code === 40) return "danger";
+  if (code === 10 || code === 31 || code === 42) return "warning";
+  if (code === 11 || code === 30 || code === 41 || code === 43 || code === 51) return "success";
+  return "neutral";
 }
 
-function Metric({ label, value, unit, note }: MetricProps) {
+interface MetricCardProps {
+  title: string;
+  value: string | undefined;
+  unit?: string | undefined;
+  note?: string | undefined;
+  statusStyle?: boolean | undefined;
+}
+
+function MetricCard({ title, value, unit, note, statusStyle }: MetricCardProps) {
   return (
-    <article className="metric">
-      <h3>{label}</h3>
-      <p className="metric-value">
-        {value ?? "—"} {value !== undefined && unit ? <small>{unit}</small> : null}
+    <article className="metric-card">
+      <span className="metric-card-title">{title}</span>
+      <p className={statusStyle ? "metric-card-value status-value" : "metric-card-value"}>
+        {value ?? "—"}
+        {value !== undefined && unit ? <span className="metric-unit">{unit}</span> : null}
       </p>
-      {note ? <span className="metric-note">{note}</span> : null}
+      {note ? <span className="metric-card-note">{note}</span> : null}
     </article>
   );
 }
@@ -190,12 +207,12 @@ function PowerChart({
   const maxVal = Math.max(100, ...combinedValues);
   const range = maxVal - minVal || 1;
 
-  const padLeft = 56;
+  const padLeft = 58;
   const padRight = 16;
-  const padTop = 16;
+  const padTop = 18;
   const padBottom = 28;
   const width = 1000;
-  const height = 260;
+  const height = 264;
   const plotWidth = width - padLeft - padRight;
   const plotHeight = height - padTop - padBottom;
 
@@ -226,13 +243,13 @@ function PowerChart({
     <div className="chart-wrap">
       <div className="chart-stats">
         <span>
-          Tepe şebeke gücü: <strong>{peakPower.toFixed(0)} W</strong>
+          Tepe şebeke gücü: <strong>{formatNumber(peakPower, 0)} W</strong>
         </span>
         <span>
-          Ortalama: <strong>{avgPower.toFixed(0)} W</strong>
+          Ortalama: <strong>{formatNumber(avgPower, 0)} W</strong>
         </span>
         <span>
-          En düşük: <strong>{minPower.toFixed(0)} W</strong>
+          En düşük: <strong>{formatNumber(minPower, 0)} W</strong>
         </span>
       </div>
       <svg
@@ -252,17 +269,17 @@ function PowerChart({
         <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotHeight} className="axis" />
 
         <text x={padLeft - 8} y={padTop + 4} textAnchor="end" className="axis-text">
-          {Math.round(maxVal)} W
+          {formatNumber(maxVal, 0)} W
         </text>
         <text x={padLeft - 8} y={toY(midVal) + 4} textAnchor="end" className="axis-text">
-          {Math.round(midVal)} W
+          {formatNumber(midVal, 0)} W
         </text>
         <text x={padLeft - 8} y={zeroY + 4} textAnchor="end" className="axis-text">
           0 W
         </text>
         {minVal < 0 ? (
           <text x={padLeft - 8} y={padTop + plotHeight + 4} textAnchor="end" className="axis-text">
-            {Math.round(minVal)} W
+            {formatNumber(minVal, 0)} W
           </text>
         ) : null}
 
@@ -563,6 +580,8 @@ export function App() {
       ? Math.max(0, Math.min(100, measurement.state_of_charge * 100))
       : undefined;
 
+  const batteryModeInfo = formatBatteryMode(measurement?.battery_mode);
+
   const viewState: "disconnected" | "loading" | "error" | "empty" | "loaded" = !connected
     ? loading
       ? "loading"
@@ -580,12 +599,12 @@ export function App() {
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div className="brand">
-          <p className="eyebrow">Akıllı Sayaç · Yerel HAN İzleme</p>
+        <div>
+          <p className="brand-eyebrow">Akıllı Sayaç · Yerel HAN İzleme</p>
           <div className="brand-row">
             <h1>Enerji ve Simülasyon Konsolu</h1>
             {connected && activeRunMeta?.meter_id ? (
-              <span className="chip neutral">{activeRunMeta.meter_id}</span>
+              <span className="meter-tag tabular">{activeRunMeta.meter_id}</span>
             ) : null}
           </div>
         </div>
@@ -618,7 +637,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                className="btn-ghost"
+                className="btn-secondary"
                 onClick={() => {
                   setShowTokenEditor((prev) => !prev);
                   setTokenDraft("");
@@ -628,7 +647,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                className="btn-ghost danger"
+                className="btn-danger-outline"
                 onClick={handleDisconnect}
                 disabled={loading || creatingTest}
               >
@@ -641,7 +660,7 @@ export function App() {
 
       <main>
         {(!connected || showTokenEditor) && (
-          <section className="panel auth-panel" aria-labelledby="auth-title">
+          <section className="card auth-card" aria-labelledby="auth-title">
             <div className="auth-copy">
               <h2 id="auth-title">
                 {connected ? "Yerel erişim belirtecini güncelle" : "Yerel API oturumu açın"}
@@ -689,7 +708,7 @@ export function App() {
         ) : null}
 
         {viewState === "disconnected" && (
-          <section className="panel empty-state" aria-label="Bağlantı bekleniyor">
+          <section className="card state-card" aria-label="Bağlantı bekleniyor">
             <h2>HAN ekranı bağlantı bekliyor</h2>
             <p>
               Sayaç ölçümleri ve simülasyon çalıştırmaları yalnızca kimlik doğrulaması yapılmış
@@ -700,14 +719,14 @@ export function App() {
         )}
 
         {viewState === "loading" && !currentRun && (
-          <section className="panel loading-state" aria-live="polite">
+          <section className="card state-card" aria-live="polite">
             <p>Simülasyon kayıtları ve sayaç ölçümleri API üzerinden yükleniyor…</p>
           </section>
         )}
 
         {connected && viewState === "empty" && (
-          <section className="panel empty-state" aria-label="Simülasyon verisi bulunamadı">
-            <span className="chip warning">Veri yok (0 çalıştırma)</span>
+          <section className="card state-card" aria-label="Simülasyon verisi bulunamadı">
+            <span className="status-chip warning">Veri yok (0 çalıştırma)</span>
             <h2>Sistemde henüz yüklü simülasyon verisi bulunmuyor</h2>
             <p>
               Yerel SQLite veritabanında kayıtlı bir simülasyon çalıştırması yok. Aşağıdaki alandan
@@ -717,42 +736,44 @@ export function App() {
         )}
 
         {connected && viewState === "loaded" && activeRunMeta && primaryTime && (
-          <section className="panel run-summary-banner" aria-labelledby="active-run-heading">
-            <div className="run-summary-header">
-              <p className="eyebrow">Aktif Simülasyon</p>
+          <section className="card run-overview" aria-labelledby="active-run-heading">
+            <div className="run-overview-title">
+              <span className="eyebrow-label">Aktif Simülasyon</span>
               <h2 id="active-run-heading">
                 {activeRunMeta.scenario_label ?? "Aktif Simülasyon Çalıştırması"}
               </h2>
             </div>
 
-            <div className="summary-facts">
-              <div>
-                <span className="fact-label">Çalıştırma zamanı</span>
-                <strong className="tabular">
+            <div className="run-facts-grid">
+              <div className="run-fact">
+                <span className="run-fact-label">Çalıştırma zamanı</span>
+                <strong className="run-fact-value tabular">
                   {primaryTime.label}
                   {primaryTime.hasExactTime ? ` (${primaryTime.timezoneLabel})` : ""}
                 </strong>
               </div>
-              <div>
-                <span className="fact-label">Kapsam (Ölçüm / Olay)</span>
-                <strong className="tabular">
+              <div className="run-fact">
+                <span className="run-fact-label">Kapsam (Ölçüm / Olay)</span>
+                <strong className="run-fact-value tabular">
                   {activeRunMeta.measurement_count.toLocaleString("tr-TR")} ölçüm ·{" "}
                   {activeRunMeta.event_count.toLocaleString("tr-TR")} olay
                 </strong>
               </div>
-              <div>
-                <span className="fact-label">Son ölçüm zamanı</span>
-                <strong className="tabular">{lastMeasurementFormatted ?? "—"}</strong>
+              <div className="run-fact">
+                <span className="run-fact-label">Son ölçüm zamanı</span>
+                <strong className="run-fact-value tabular">
+                  {lastMeasurementFormatted ?? "—"}
+                </strong>
               </div>
             </div>
           </section>
         )}
 
         {connected && (
-          <section className="panel workspace-panel" aria-labelledby="new-test-title">
-            <div className="section-heading">
+          <section className="card" aria-labelledby="new-test-title">
+            <div className="section-header-bar">
               <div>
-                <p className="eyebrow">Simülasyon Yönetimi</p>
+                <span className="eyebrow-label">Simülasyon Yönetimi</span>
                 <h2 id="new-test-title">Yeni test oluştur</h2>
               </div>
             </div>
@@ -763,11 +784,8 @@ export function App() {
                 başlatmak için <code>operator</code> veya <code>admin</code> belirteci kullanın.
               </div>
             ) : (
-              <form
-                onSubmit={(event) => void handleRunSyntheticTest(event)}
-                className="synthetic-form"
-              >
-                <div className="form-grid">
+              <form onSubmit={(event) => void handleRunSyntheticTest(event)}>
+                <div className="test-form-grid">
                   <label>
                     Test senaryosu
                     <select
@@ -795,17 +813,13 @@ export function App() {
                     />
                   </label>
                   <div className="form-submit-cell">
-                    <button
-                      type="submit"
-                      disabled={creatingTest || loading}
-                      className="btn-primary"
-                    >
+                    <button type="submit" disabled={creatingTest || loading}>
                       {creatingTest ? "Test çalıştırılıyor…" : "Testi başlat"}
                     </button>
                   </div>
                 </div>
                 {activeScenarioInfo ? (
-                  <p className="scenario-desc">
+                  <p className="scenario-note">
                     <strong>Senaryo kapsamı:</strong> {activeScenarioInfo.description}
                   </p>
                 ) : null}
@@ -816,65 +830,98 @@ export function App() {
 
         {connected && viewState === "loaded" && (
           <>
-            <section className="kpi-grid" aria-label="Temel durum göstergeleri">
-              <article className="kpi-card">
-                <span className="kpi-label">Toplam net tüketim</span>
-                <p className="kpi-number tabular">
-                  {formatNumber(energyTotal, 3) ?? "—"} <small>kWh</small>
-                </p>
-                <span className="kpi-sub tabular">
-                  T1: {formatNumber(energy?.t1_kwh, 2) ?? "—"} · T2:{" "}
-                  {formatNumber(energy?.t2_kwh, 2) ?? "—"} · T3:{" "}
-                  {formatNumber(energy?.t3_kwh, 2) ?? "—"} kWh
+            <section
+              id="electric-section"
+              className="section-block"
+              aria-labelledby="electric-title"
+            >
+              <div className="section-header-bar">
+                <div>
+                  <h2 id="electric-title">Elektriksel ölçümler</h2>
+                  <p className="section-subtitle">
+                    Son dakika metrologi okumaları ve aktif koruma/röle durumu
+                  </p>
+                </div>
+                <span
+                  className={
+                    measurement?.valid === 1
+                      ? "status-chip success"
+                      : measurement?.valid === 0
+                        ? "status-chip warning"
+                        : "status-chip"
+                  }
+                >
+                  {measurement?.valid === 1
+                    ? "Ölçüm geçerli"
+                    : measurement?.valid === 0
+                      ? "Ölçüm geçersiz"
+                      : "Kalite bayrağı yok"}
                 </span>
-              </article>
+              </div>
 
-              <article className="kpi-card">
-                <span className="kpi-label">Hesaplanan fatura</span>
-                <p className="kpi-number tabular">{formatMoney(bill?.totalMicrolira) ?? "—"}</p>
-                <span className="kpi-sub">
-                  {tariff?.name ?? "Tarife yok"}
-                  {tariff?.demonstration ? " · Demonstrasyon fiyatı" : ""}
-                </span>
-              </article>
-
-              <article className="kpi-card">
-                <span className="kpi-label">Batarya doluluğu (SOC)</span>
-                <p className="kpi-number tabular">
-                  {socPercent !== undefined ? `${socPercent.toFixed(1)}` : "—"}{" "}
-                  {socPercent !== undefined ? <small>%</small> : null}
-                </p>
-                <progress
-                  className="soc-progress"
-                  value={socPercent ?? 0}
-                  max={100}
-                  aria-label="Batarya doluluk oranı"
+              <div className="measurements-grid">
+                <MetricCard
+                  title="Gerilim"
+                  value={formatNumber(measurement?.voltage_rms_v)}
+                  unit="V RMS"
                 />
-                <span className="kpi-sub tabular">
-                  Mod: {formatBatteryMode(measurement?.battery_mode) ?? "—"} · Güç:{" "}
-                  {formatNumber(measurement?.battery_power_w, 0) ?? "—"} W
-                </span>
-              </article>
-
-              <article className="kpi-card">
-                <span className="kpi-label">Röle ve şebeke durumu</span>
-                <p className="kpi-number">
-                  {runRelayState
-                    ? formatRelayState(runRelayState)
-                    : formatRelayState(meter?.relay_state)}
-                </p>
-                <span className="kpi-sub">
-                  Şebeke: {formatGridState(meter?.grid_state)} · Aşırı güç:{" "}
-                  {meter?.overload_active ? "Aktif" : "Yok"}
-                </span>
-              </article>
+                <MetricCard
+                  title="Akım"
+                  value={formatNumber(measurement?.current_rms_a)}
+                  unit="A RMS"
+                />
+                <MetricCard
+                  title="Aktif güç"
+                  value={formatNumber(measurement?.active_power_w)}
+                  unit="W"
+                  note="Şebekeden net çekilen"
+                />
+                <MetricCard
+                  title="Reaktif güç"
+                  value={formatNumber(measurement?.reactive_power_var)}
+                  unit="var"
+                />
+                <MetricCard
+                  title="Görünür güç"
+                  value={formatNumber(measurement?.apparent_power_va)}
+                  unit="VA"
+                />
+                <MetricCard
+                  title="Güç faktörü (cosφ)"
+                  value={formatNumber(measurement?.cos_phi, 3)}
+                  note="İşareti aktif gücü izler"
+                />
+                <MetricCard
+                  title="Endüktif / kapasitif"
+                  value={
+                    energy
+                      ? `${formatNumber(energy.inductive_kvarh, 3)} / ${formatNumber(energy.capacitive_kvarh, 3)}`
+                      : undefined
+                  }
+                  unit="kVArh"
+                />
+                <MetricCard
+                  title="Röle ve şebeke"
+                  value={
+                    runRelayState
+                      ? formatRelayState(runRelayState)
+                      : formatRelayState(meter?.relay_state)
+                  }
+                  statusStyle
+                  note={`Şebeke: ${formatGridState(meter?.grid_state)} · Aşırı güç: ${
+                    meter?.overload_active ? "Aktif" : "Yok"
+                  }`}
+                />
+              </div>
             </section>
 
-            <section id="power-section" className="panel" aria-labelledby="consumption-title">
-              <div className="section-heading">
+            <section id="power-section" className="card" aria-labelledby="consumption-title">
+              <div className="section-header-bar">
                 <div>
-                  <p className="eyebrow">Güç Profili</p>
-                  <h2 id="consumption-title">Şebekeden net aktif güç ve batarya desteği</h2>
+                  <h2 id="consumption-title">Şebekeden net aktif güç ve tüketim profili</h2>
+                  <p className="section-subtitle">
+                    Gün içi 24 saatlik net şebeke gücü ve isteğe bağlı batarya güç eğrisi
+                  </p>
                 </div>
                 <div className="chart-controls">
                   <label className="checkbox-inline">
@@ -904,194 +951,173 @@ export function App() {
               <PowerChart points={series} showBatteryOverlay={showBatteryOverlay} />
             </section>
 
-            <section id="electric-section" className="panel" aria-labelledby="electric-title">
-              <div className="section-heading">
-                <div>
-                  <p className="eyebrow">Elektriksel Ölçümler</p>
-                  <h2 id="electric-title">Son dakika kaydı</h2>
-                </div>
-                <span
-                  className={
-                    measurement?.valid === 0 || measurement?.valid === undefined
-                      ? "chip warning"
-                      : "chip ok"
-                  }
-                >
-                  {measurement?.valid === 1
-                    ? "Ölçüm geçerli"
-                    : measurement?.valid === 0
-                      ? "Ölçüm geçersiz"
-                      : "Kalite bayrağı yok"}
-                </span>
-              </div>
-              <div className="metrics metrics-four-col">
-                <Metric
-                  label="Gerilim"
-                  value={formatNumber(measurement?.voltage_rms_v)}
-                  unit="V rms"
-                />
-                <Metric
-                  label="Akım"
-                  value={formatNumber(measurement?.current_rms_a)}
-                  unit="A rms"
-                />
-                <Metric
-                  label="Aktif güç"
-                  value={formatNumber(measurement?.active_power_w)}
-                  unit="W"
-                  note="Şebekeden net çekilen"
-                />
-                <Metric
-                  label="Reaktif güç"
-                  value={formatNumber(measurement?.reactive_power_var)}
-                  unit="var"
-                />
-                <Metric
-                  label="Görünür güç"
-                  value={formatNumber(measurement?.apparent_power_va)}
-                  unit="VA"
-                />
-                <Metric
-                  label="cosφ"
-                  value={formatNumber(measurement?.cos_phi, 3)}
-                  note="İşareti aktif gücü izler"
-                />
-                <Metric
-                  label="Endüktif / kapasitif"
-                  value={
-                    energy
-                      ? `${formatNumber(energy.inductive_kvarh, 3)} / ${formatNumber(energy.capacitive_kvarh, 3)}`
-                      : undefined
-                  }
-                  unit="kVArh"
-                />
-                <Metric
-                  label="Çalıştırma rölesi"
-                  value={runRelayState ? formatRelayState(runRelayState) : undefined}
-                  note={
-                    measurement?.relay_command !== undefined
-                      ? `Komut: ${measurement.relay_command} (1: enerji ver, 0: kes)`
-                      : undefined
-                  }
-                />
-              </div>
-            </section>
-
             <div className="two-col-equal">
-              <section id="battery-section" className="panel" aria-labelledby="battery-title">
-                <div className="section-heading">
+              <section id="battery-section" className="card" aria-labelledby="battery-title">
+                <div className="section-header-bar">
                   <div>
-                    <p className="eyebrow">Batarya Yönetimi</p>
-                    <h2 id="battery-title">Depolama durumu</h2>
+                    <h2 id="battery-title">Batarya yönetimi</h2>
+                    <p className="section-subtitle">Depolama doluluğu ve anlık çalışma modu</p>
                   </div>
+                  <span className={`status-chip ${batteryModeInfo.tone}`}>
+                    {batteryModeInfo.label}
+                  </span>
                 </div>
-                <div className="metrics metrics-three-col">
-                  <Metric
-                    label="Doluluk (SOC)"
-                    value={socPercent !== undefined ? socPercent.toFixed(1) : undefined}
-                    unit="%"
+
+                <div>
+                  <div className="battery-hero">
+                    <div>
+                      <span className="hero-stat-label">Doluluk oranı (SOC)</span>
+                      <p className="hero-stat-value">
+                        {socPercent !== undefined ? formatNumber(socPercent, 1) : "—"}
+                        {socPercent !== undefined ? (
+                          <span className="hero-stat-unit">%</span>
+                        ) : null}
+                      </p>
+                    </div>
+                  </div>
+                  <progress
+                    className="soc-progress"
+                    value={socPercent ?? 0}
+                    max={100}
+                    aria-label="Batarya doluluk oranı"
                   />
-                  <Metric
-                    label="Çalışma modu"
-                    value={formatBatteryMode(measurement?.battery_mode)}
-                  />
-                  <Metric
-                    label="Batarya gücü"
-                    value={formatNumber(measurement?.battery_power_w)}
-                    unit="W"
-                    note="+ deşarj, − şarj"
-                  />
+                </div>
+
+                <div className="sub-details-grid">
+                  <div className="sub-detail-item">
+                    <span className="sub-detail-label">Batarya gücü</span>
+                    <strong className="sub-detail-value">
+                      {measurement?.battery_power_w !== undefined
+                        ? `${formatNumber(measurement.battery_power_w, 2)} W`
+                        : "—"}
+                    </strong>
+                    <span className="sub-detail-note">+ deşarj, − şarj</span>
+                  </div>
+                  <div className="sub-detail-item">
+                    <span className="sub-detail-label">Röle komutu</span>
+                    <strong className="sub-detail-value">
+                      {measurement?.relay_command === 1
+                        ? "1 (Enerji ver)"
+                        : measurement?.relay_command === 0
+                          ? "0 (Kes)"
+                          : "—"}
+                    </strong>
+                    <span className="sub-detail-note">Model kontrol sinyali</span>
+                  </div>
                 </div>
               </section>
 
-              <section className="panel" aria-labelledby="billing-title">
-                <div className="section-heading">
+              <section className="card" aria-labelledby="billing-title">
+                <div className="section-header-bar">
                   <div>
-                    <p className="eyebrow">Faturalandırma</p>
-                    <h2 id="billing-title">Sabitlenmiş tarife snapshot’ı</h2>
+                    <h2 id="billing-title">Faturalandırma</h2>
+                    <p className="section-subtitle">
+                      {tariff?.name ?? "Sabitlenmiş tarife snapshot’ı"}
+                    </p>
                   </div>
                   {tariff?.demonstration ? (
-                    <span className="chip warning">Demonstrasyon fiyatı</span>
+                    <span className="status-chip warning">Demonstrasyon fiyatı</span>
                   ) : null}
                 </div>
-                <div className="metrics metrics-three-col">
-                  <Metric
-                    label="T1 / T2 / T3 fiyatı"
-                    value={
-                      tariff?.pricesMicroliraPerKWh
-                        ? `${formatNumber((tariff.pricesMicroliraPerKWh.t1 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t2 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t3 ?? 0) / 1_000_000, 2)}`
-                        : undefined
-                    }
-                    unit="TL/kWh"
-                  />
-                  <Metric
-                    label="Dağıtım bedeli"
-                    value={
-                      tariff?.pricesMicroliraPerKWh?.distribution === undefined
-                        ? undefined
-                        : formatNumber(tariff.pricesMicroliraPerKWh.distribution / 1_000_000, 2)
-                    }
-                    unit="TL/kWh"
-                  />
-                  <Metric
-                    label="Fiyatlanmayan ihracat"
-                    value={dashboard?.billing?.excluded_net_export_wh}
-                    unit="Wh"
-                    note="Otomatik indirim uygulanmaz"
-                  />
+
+                <div>
+                  <span className="hero-stat-label">Hesaplanan toplam bedel</span>
+                  <p className="hero-stat-value">{formatMoney(bill?.totalMicrolira) ?? "—"}</p>
+                </div>
+
+                <div className="sub-details-grid">
+                  <div className="sub-detail-item">
+                    <span className="sub-detail-label">Toplam net enerji</span>
+                    <strong className="sub-detail-value">
+                      {energyTotal !== undefined ? `${formatNumber(energyTotal, 2)} kWh` : "—"}
+                    </strong>
+                    <span className="sub-detail-note">
+                      T1 {formatNumber(energy?.t1_kwh, 2) ?? "—"} · T2{" "}
+                      {formatNumber(energy?.t2_kwh, 2) ?? "—"} · T3{" "}
+                      {formatNumber(energy?.t3_kwh, 2) ?? "—"} kWh
+                    </span>
+                  </div>
+                  <div className="sub-detail-item">
+                    <span className="sub-detail-label">Tarife (T1 / T2 / T3)</span>
+                    <strong className="sub-detail-value">
+                      {tariff?.pricesMicroliraPerKWh
+                        ? `${formatNumber((tariff.pricesMicroliraPerKWh.t1 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t2 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t3 ?? 0) / 1_000_000, 2)} TL/kWh`
+                        : "—"}
+                    </strong>
+                    <span className="sub-detail-note">
+                      Dağıtım:{" "}
+                      {tariff?.pricesMicroliraPerKWh?.distribution !== undefined
+                        ? `${formatNumber(tariff.pricesMicroliraPerKWh.distribution / 1_000_000, 2)} TL/kWh`
+                        : "—"}{" "}
+                      · İhracat: {dashboard?.billing?.excluded_net_export_wh ?? 0} Wh
+                    </span>
+                  </div>
                 </div>
               </section>
             </div>
 
-            <section id="events-section" className="panel events" aria-labelledby="events-title">
-              <div className="section-heading">
+            <section id="events-section" className="card" aria-labelledby="events-title">
+              <div className="section-header-bar">
                 <div>
-                  <p className="eyebrow">Olay Geçmişi</p>
-                  <h2 id="events-title">Koruma ve şebeke olayları</h2>
+                  <h2 id="events-title">Şebeke olayları</h2>
+                  <p className="section-subtitle">Koruma, kesinti ve yeniden bağlantı kayıtları</p>
                 </div>
-                <div className="events-controls">
-                  <label className="inline-select">
-                    Sayfa boyutu
-                    <select
-                      value={eventPageSize}
-                      onChange={(event) => {
-                        setEventPageSize(Number(event.target.value) as PageSize);
-                        setEventPage(1);
-                      }}
-                    >
-                      <option value={10}>10 olay</option>
-                      <option value={20}>20 olay</option>
-                      <option value={50}>50 olay</option>
-                    </select>
-                  </label>
-                </div>
+                <label className="inline-select">
+                  Sayfa boyutu
+                  <select
+                    value={eventPageSize}
+                    onChange={(event) => {
+                      setEventPageSize(Number(event.target.value) as PageSize);
+                      setEventPage(1);
+                    }}
+                  >
+                    <option value={10}>10 olay</option>
+                    <option value={20}>20 olay</option>
+                    <option value={50}>50 olay</option>
+                  </select>
+                </label>
               </div>
 
               {pagedEvents.totalItems ? (
                 <>
-                  <ul className="events-list">
-                    {pagedEvents.items.map((event, index) => (
-                      <li key={event.id ?? `${event.occurred_at}-${index}`}>
-                        <time className="tabular">
-                          {formatRunTimestamp(
-                            event.occurred_at ?? event.exported_at,
-                            activeRunMeta?.timezone ?? "+03:00",
-                          ) ??
-                            event.occurred_at ??
-                            event.exported_at}
-                        </time>
-                        <strong className="event-code">
-                          {event.event_code !== undefined
-                            ? `Kod ${event.event_code}`
-                            : (event.severity ?? "Bilgi")}
-                        </strong>
-                        <span>
-                          {event.event_name ?? event.message ?? "Açıklama yok"}
-                          {event.rejection_reason ? ` — ${event.rejection_reason}` : ""}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
+                  <div className="events-table-wrap">
+                    <table className="events-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Zaman</th>
+                          <th scope="col">Kod</th>
+                          <th scope="col">Olay ve açıklama</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {pagedEvents.items.map((event, index) => (
+                          <tr key={event.id ?? `${event.occurred_at}-${index}`}>
+                            <td className="events-time-cell tabular">
+                              {formatRunTimestamp(
+                                event.occurred_at ?? event.exported_at,
+                                activeRunMeta?.timezone ?? "+03:00",
+                              ) ??
+                                event.occurred_at ??
+                                event.exported_at}
+                            </td>
+                            <td>
+                              <span
+                                className={`status-chip ${eventSeverityTone(event.event_code)}`}
+                              >
+                                {event.event_code !== undefined
+                                  ? `Kod ${event.event_code}`
+                                  : (event.severity ?? "Bilgi")}
+                              </span>
+                            </td>
+                            <td>
+                              {event.event_name ?? event.message ?? "Açıklama yok"}
+                              {event.rejection_reason ? ` — ${event.rejection_reason}` : ""}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
 
                   <div className="pagination-bar" aria-label="Olay sayfalama kontrolleri">
                     <span className="pagination-info tabular">

@@ -1,4 +1,7 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { App } from "./App.js";
 import {
   formatApiErrorMessage,
   formatRunPrimaryTime,
@@ -85,5 +88,16 @@ describe("HAN simulation formatting and pagination helpers", () => {
     expect(authErr).toContain("belirteci geçersiz");
     const rateErr = formatApiErrorMessage(429, "RATE_LIMITED");
     expect(rateErr).toContain("Çok fazla istek");
+  });
+
+  it("renders App cleanly in disconnected state without inline styles or removed sections", () => {
+    const html = renderToStaticMarkup(createElement(App));
+    expect(html).toContain("Enerji ve Simülasyon Konsolu");
+    expect(html).toContain("Yerel API oturumu açın");
+    expect(html).toContain("HAN ekranı bağlantı bekliyor");
+    expect(html).not.toContain('style="');
+    expect(html).not.toContain("Geçmiş ve Kıyaslama");
+    expect(html).not.toContain("MATLAB çıktısı içe aktar");
+    expect(html).not.toContain("Teknik ayrıntılar");
   });
 });

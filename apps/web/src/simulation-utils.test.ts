@@ -1,20 +1,25 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { App, PowerChart } from "./App.js";
 import {
+  buildContinuousTariffSegments,
   buildTariffChartSeries,
   classifyTariffPeriod,
-  extractContiguousPeriodSegments,
   formatApiErrorMessage,
   formatRunPrimaryTime,
   formatRunTimestamp,
   paginateEvents,
   sortEventsNewestFirst,
+  TARIFF_AXIS_TICKS,
   TARIFF_BANDS,
   tariffPeriodLabel,
   type SimulationEventItem,
   type SimulationRun,
+  type TariffSeriesInputPoint,
 } from "./simulation-utils.js";
 
 function makeRun(overrides: Partial<SimulationRun> = {}): SimulationRun {
@@ -112,7 +117,7 @@ describe("HAN simulation formatting and pagination helpers", () => {
     expect(html).not.toContain("Teknik ayrıntılar");
   });
 
-  it("classifies Gece (00-06, 22-24), Gündüz (06-17), and Puant (17-22) boundaries accurately", () => {
+  it("classifies Gece (00-06, 22-24), Gündüz (06-17), and Puant (17-22) boundaries and axis ticks accurately", () => {
     expect(classifyTariffPeriod(0)).toBe("gece");
     expect(classifyTariffPeriod(359)).toBe("gece");
     expect(classifyTariffPeriod(360)).toBe("gunduz");
@@ -132,72 +137,219 @@ describe("HAN simulation formatting and pagination helpers", () => {
       { id: "puant", period: "puant", label: "Puant", startMinute: 1020, endMinute: 1320 },
       { id: "gece-2", period: "gece", label: "Gece", startMinute: 1320, endMinute: 1440 },
     ]);
+
+    expect(TARIFF_AXIS_TICKS).toEqual([
+      { minute: 0, label: "00:00" },
+      { minute: 360, label: "06:00" },
+      { minute: 1020, label: "17:00" },
+      { minute: 1320, label: "22:00" },
+      { minute: 1440, label: "24:00" },
+    ]);
   });
 
-  it("splits derived tariff series so Gece renders as two separate segments without bridging across daytime", () => {
-    const raw = Array.from({ length: 96 }, (_, idx) => {
+  it("maintains continuous matching join coordinates at 06:00, 17:00, and 22:00 across 1m, 15m, and 60m resolutions", () => {
+    for (const step of [1, 15, 60] as const) {
+      const count = 1440 / step;
+      const raw: TariffSeriesInputPoint[] = Array.from({ length: count }, (_, idx) => {
+        const minute = idx * step;
+        return {
+          minute,
+          measured_at: `2026-12-06T${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}:00+03:00`,
+          // Include positive, zero, and negative power across tariff boundaries
+          active_power_w: minute === 1020 ? 0 : minute < 600 ? -250 + idx * 5 : 400 + idx * 10,
+          battery_power_w: 0,
+        };
+      });
+
+      const segments = buildContinuousTariffSegments(raw, { bucketMinutes: step });
+      expect(segments).toHaveLength(4);
+      expect(segments.map((segment) => segment.period)).toEqual([
+        "gece",
+        "gunduz",
+        "puant",
+        "gece",
+      ]);
+
+      // Exact matching join coordinates at 06:00 (360), 17:00 (1020), and 22:00 (1320)
+      expect(segments[0]?.points.at(-1)?.minute).toBe(360);
+      expect(segments[1]?.points[0]?.minute).toBe(360);
+      expect(segments[0]?.points.at(-1)?.value).toBe(segments[1]?.points[0]?.value);
+
+      expect(segments[1]?.points.at(-1)?.minute).toBe(1020);
+      expect(segments[2]?.points[0]?.minute).toBe(1020);
+      expect(segments[1]?.points.at(-1)?.value).toBe(segments[2]?.points[0]?.value);
+
+      expect(segments[2]?.points.at(-1)?.minute).toBe(1320);
+      expect(segments[3]?.points[0]?.minute).toBe(1320);
+      expect(segments[2]?.points.at(-1)?.value).toBe(segments[3]?.points[0]?.value);
+
+      // No fabricated 24:00 (1440) endpoint beyond last actual bucket
+      expect(segments[3]?.points.at(-1)?.minute).toBe(1440 - step);
+    }
+  });
+
+  it("interpolates visual boundary splits without inventing measurement records and preserves real gaps", () => {
+    // Boundary split across missing timestamp inside continuous valid sparse span (355 -> 365)
+    const sparse: TariffSeriesInputPoint[] = [
+      {
+        minute: 355,
+        measured_at: "2026-12-06T05:55:00+03:00",
+        active_power_w: 100,
+        battery_power_w: 0,
+      },
+      {
+        minute: 365,
+        measured_at: "2026-12-06T06:05:00+03:00",
+        active_power_w: 200,
+        battery_power_w: 0,
+      },
+    ];
+    expect(buildTariffChartSeries(sparse)).toHaveLength(2);
+    const sparseSegments = buildContinuousTariffSegments(sparse);
+    expect(sparseSegments).toHaveLength(2);
+    expect(sparseSegments[0]?.period).toBe("gece");
+    expect(sparseSegments[0]?.points.at(-1)).toEqual({
+      minute: 360,
+      value: 150,
+      period: "gece",
+      interpolated: true,
+    });
+    expect(sparseSegments[1]?.period).toBe("gunduz");
+    expect(sparseSegments[1]?.points[0]).toEqual({
+      minute: 360,
+      value: 150,
+      period: "gunduz",
+      interpolated: true,
+    });
+
+    // Real null invalid gap at 06:00 (360) must NOT be bridged
+    const withNullGap: TariffSeriesInputPoint[] = [
+      {
+        minute: 345,
+        measured_at: "2026-12-06T05:45:00+03:00",
+        active_power_w: 400,
+        battery_power_w: 0,
+      },
+      {
+        minute: 360,
+        measured_at: "2026-12-06T06:00:00+03:00",
+        active_power_w: null,
+        battery_power_w: null,
+      },
+      {
+        minute: 375,
+        measured_at: "2026-12-06T06:15:00+03:00",
+        active_power_w: 700,
+        battery_power_w: 0,
+      },
+    ];
+    const gapSegments = buildContinuousTariffSegments(withNullGap, { bucketMinutes: 15 });
+    expect(gapSegments).toHaveLength(2);
+    expect(gapSegments[0]?.points.map((p) => p.minute)).toEqual([345]);
+    expect(gapSegments[1]?.points.map((p) => p.minute)).toEqual([375]);
+
+    // Real missing buckets (e.g., 15-min cadence skipping 345) must NOT be bridged
+    const omittedBucket: TariffSeriesInputPoint[] = Array.from({ length: 12 }, (_, idx) => {
+      const minute = 270 + idx * 15;
+      return {
+        minute,
+        measured_at: `2026-12-06T00:00:00+03:00`,
+        active_power_w: 500 + idx * 20,
+        battery_power_w: 0,
+      };
+    }).filter((pt) => pt.minute !== 345);
+    const omittedSegments = buildContinuousTariffSegments(omittedBucket, { bucketMinutes: 15 });
+    expect(omittedSegments).toHaveLength(2);
+    expect(omittedSegments[0]?.points.at(-1)?.minute).toBe(330);
+    expect(omittedSegments[1]?.points[0]?.minute).toBe(360);
+
+    // Empty dataset produces zero segments
+    expect(buildContinuousTariffSegments([])).toEqual([]);
+  });
+
+  it("renders continuous SVG polyline joins, 00/06/17/22/24 axis ticks, identical Gece styling, and mandatory distinct tokens", () => {
+    const points = Array.from({ length: 96 }, (_, idx) => {
       const minute = idx * 15;
       return {
         minute,
         measured_at: `2026-12-06T${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}:00+03:00`,
-        active_power_w: 500 + idx * 10,
-        battery_power_w: 0,
+        valid_count: 15,
+        invalid_count: 0,
+        active_power_w: 600 + idx * 12,
+        interval_energy_kwh: 0.6,
+        battery_power_w: minute >= 1020 && minute < 1320 ? 400 : 0,
+        state_of_charge: 0.7,
+        overload_warning: 0,
       };
     });
-    const derived = buildTariffChartSeries(raw);
-    expect(derived[0]?.gece).toBe(500);
-    expect(derived[0]?.gunduz).toBeNull();
-    expect(derived[0]?.puant).toBeNull();
-
-    const geceSegments = extractContiguousPeriodSegments(derived, "gece");
-    const gunduzSegments = extractContiguousPeriodSegments(derived, "gunduz");
-    const puantSegments = extractContiguousPeriodSegments(derived, "puant");
-
-    expect(geceSegments).toHaveLength(2);
-    expect(geceSegments[0]?.[0]?.minute).toBe(0);
-    expect(geceSegments[0]?.at(-1)?.minute).toBe(345);
-    expect(geceSegments[1]?.[0]?.minute).toBe(1320);
-    expect(geceSegments[1]?.at(-1)?.minute).toBe(1425);
-
-    expect(gunduzSegments).toHaveLength(1);
-    expect(gunduzSegments[0]?.[0]?.minute).toBe(360);
-    expect(gunduzSegments[0]?.at(-1)?.minute).toBe(1005);
-
-    expect(puantSegments).toHaveLength(1);
-    expect(puantSegments[0]?.[0]?.minute).toBe(1020);
-    expect(puantSegments[0]?.at(-1)?.minute).toBe(1305);
-  });
-
-  it("renders PowerChart with 4 background bands, 3 tariff line series, 5 clean X-axis ticks, and legend", () => {
-    const points = Array.from({ length: 24 }, (_, hour) => ({
-      minute: hour * 60,
-      measured_at: `2026-12-06T${String(hour).padStart(2, "0")}:00:00+03:00`,
-      valid_count: 60,
-      invalid_count: 0,
-      active_power_w: 600 + hour * 50,
-      interval_energy_kwh: 0.6,
-      battery_power_w: hour >= 17 && hour < 22 ? 400 : 0,
-      state_of_charge: 0.7,
-      overload_warning: 0,
-    }));
 
     const chartHtml = renderToStaticMarkup(
-      createElement(PowerChart, { points, day: "2026-12-06", showBatteryOverlay: true }),
+      createElement(PowerChart, {
+        points,
+        day: "2026-12-06",
+        showBatteryOverlay: true,
+        bucketMinutes: 15,
+      }),
     );
-    expect(chartHtml).toContain("band-gece");
-    expect(chartHtml).toContain("band-gunduz");
-    expect(chartHtml).toContain("band-puant");
+
+    expect((chartHtml.match(/class="tariff-band band-gece"/g) ?? []).length).toBe(2);
+    expect((chartHtml.match(/class="tariff-band band-gunduz"/g) ?? []).length).toBe(1);
+    expect((chartHtml.match(/class="tariff-band band-puant"/g) ?? []).length).toBe(1);
     expect((chartHtml.match(/class="power-line-gece"/g) ?? []).length).toBe(2);
     expect((chartHtml.match(/class="power-line-gunduz"/g) ?? []).length).toBe(1);
     expect((chartHtml.match(/class="power-line-puant"/g) ?? []).length).toBe(1);
-    expect(chartHtml).toContain("00:00");
-    expect(chartHtml).toContain("06:00");
-    expect(chartHtml).toContain("12:00");
-    expect(chartHtml).toContain("17:00");
-    expect(chartHtml).toContain("22:00");
+
+    // Adjacent SVG polylines must share the exact SVG join vertex at 06:00, 17:00, and 22:00
+    const coordsMatches = [
+      ...chartHtml.matchAll(/<polyline points="([^"]+)" class="power-line-(gece|gunduz|puant)"/g),
+    ];
+    expect(coordsMatches).toHaveLength(4);
+    const gece1Pts = coordsMatches[0]?.[1]?.split(" ") ?? [];
+    const gunduzPts = coordsMatches[1]?.[1]?.split(" ") ?? [];
+    const puantPts = coordsMatches[2]?.[1]?.split(" ") ?? [];
+    const gece2Pts = coordsMatches[3]?.[1]?.split(" ") ?? [];
+    expect(gece1Pts.at(-1)).toBe(gunduzPts[0]);
+    expect(gunduzPts.at(-1)).toBe(puantPts[0]);
+    expect(puantPts.at(-1)).toBe(gece2Pts[0]);
+
+    // Tariff background bands must match exact 6h, 11h, 5h, 2h proportions with zero gaps
+    const bandMatches = [
+      ...chartHtml.matchAll(
+        /<rect x="([^"]+)" y="[^"]+" width="([^"]+)" height="[^"]+" class="tariff-band/g,
+      ),
+    ];
+    expect(bandMatches).toHaveLength(4);
+    const bandBoxes = bandMatches.map((m) => ({
+      x: Number(m[1]),
+      width: Number(m[2]),
+    }));
+    expect(bandBoxes[0]!.x + bandBoxes[0]!.width).toBeCloseTo(bandBoxes[1]!.x, 5);
+    expect(bandBoxes[1]!.x + bandBoxes[1]!.width).toBeCloseTo(bandBoxes[2]!.x, 5);
+    expect(bandBoxes[2]!.x + bandBoxes[2]!.width).toBeCloseTo(bandBoxes[3]!.x, 5);
+    expect(bandBoxes[1]!.width / bandBoxes[0]!.width).toBeCloseTo(11 / 6, 5);
+    expect(bandBoxes[2]!.width / bandBoxes[0]!.width).toBeCloseTo(5 / 6, 5);
+    expect(bandBoxes[3]!.width / bandBoxes[0]!.width).toBeCloseTo(2 / 6, 5);
+
+    // Required X-axis labels only (00:00 — 06:00 — 17:00 — 22:00 — 24:00)
+    expect(chartHtml).toContain(">00:00<");
+    expect(chartHtml).toContain(">06:00<");
+    expect(chartHtml).not.toContain(">12:00<");
+    expect(chartHtml).toContain(">17:00<");
+    expect(chartHtml).toContain(">22:00<");
+    expect(chartHtml).toContain(">24:00<");
     expect(chartHtml).toContain("Gece (00:00–06:00, 22:00–24:00)");
     expect(chartHtml).toContain("Gündüz (06:00–17:00)");
     expect(chartHtml).toContain("Puant (17:00–22:00)");
     expect(chartHtml).not.toContain('style="');
+
+    // Verify mandatory CSS tokens exist and distinguish Gece, Gündüz, and Puant
+    const stylesPath = resolve(dirname(fileURLToPath(import.meta.url)), "styles.css");
+    const stylesSource = readFileSync(stylesPath, "utf8");
+    expect(stylesSource).toContain("--tariff-night-bg: rgba(99, 102, 184, 0.16);");
+    expect(stylesSource).toMatch(/--tariff-day-bg:\s*rgba\(231,\s*179,\s*62,\s*0\.20?\);/);
+    expect(stylesSource).toContain("--tariff-peak-bg: rgba(211, 93, 69, 0.16);");
+    expect(stylesSource).toContain("--tariff-night-line: #494c99;");
+    expect(stylesSource).toContain("--tariff-day-line: #946200;");
+    expect(stylesSource).toContain("--tariff-peak-line: #b04430;");
   });
 });

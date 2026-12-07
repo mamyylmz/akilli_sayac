@@ -1,7 +1,7 @@
 import { useMemo, useState, type FormEvent, type MouseEvent } from "react";
 import {
+  buildContinuousTariffSegments,
   buildTariffChartSeries,
-  extractContiguousPeriodSegments,
   formatApiErrorMessage,
   formatCalendarDay,
   formatRunPrimaryTime,
@@ -9,11 +9,11 @@ import {
   paginateEvents,
   TARIFF_AXIS_TICKS,
   TARIFF_BANDS,
+  TARIFF_BOUNDARIES,
   tariffPeriodLabel,
   type PageSize,
   type SimulationEventItem,
   type SimulationRun,
-  type TariffPeriodKey,
 } from "./simulation-utils";
 
 interface SessionInfo {
@@ -161,17 +161,26 @@ export function PowerChart({
   points,
   day,
   showBatteryOverlay,
+  bucketMinutes,
 }: {
   points: SeriesPoint[];
   day?: string;
   showBatteryOverlay: boolean;
+  bucketMinutes?: 1 | 15 | 60 | undefined;
 }) {
   const [hoveredMinute, setHoveredMinute] = useState<number | null>(null);
 
   const tariffSeries = useMemo(() => buildTariffChartSeries(points), [points]);
   const usable = useMemo(
-    () => tariffSeries.filter((point) => point.active_power_w !== null),
+    () =>
+      tariffSeries.filter(
+        (point) => point.active_power_w !== null && Number.isFinite(point.active_power_w),
+      ),
     [tariffSeries],
+  );
+  const continuousSegments = useMemo(
+    () => buildContinuousTariffSegments(tariffSeries, { bucketMinutes }),
+    [tariffSeries, bucketMinutes],
   );
 
   if (usable.length < 2) {
@@ -192,7 +201,7 @@ export function PowerChart({
   const range = maxVal - minVal || 1;
 
   const padLeft = 58;
-  const padRight = 18;
+  const padRight = 20;
   const padTop = 24;
   const padBottom = 34;
   const width = 1000;
@@ -203,16 +212,6 @@ export function PowerChart({
   const toX = (minute: number) =>
     padLeft + (Math.max(0, Math.min(1440, minute)) / 1440) * plotWidth;
   const toY = (val: number) => padTop + plotHeight - ((val - minVal) / range) * plotHeight;
-
-  const periodOrder: TariffPeriodKey[] = ["gece", "gunduz", "puant"];
-  const segmentsByPeriod: Record<
-    TariffPeriodKey,
-    ReturnType<typeof extractContiguousPeriodSegments>
-  > = {
-    gece: extractContiguousPeriodSegments(tariffSeries, "gece"),
-    gunduz: extractContiguousPeriodSegments(tariffSeries, "gunduz"),
-    puant: extractContiguousPeriodSegments(tariffSeries, "puant"),
-  };
 
   const batteryCoords =
     showBatteryOverlay && hasBatteryData
@@ -295,7 +294,7 @@ export function PowerChart({
         role="img"
         aria-label="Seçilen günün Gece, Gündüz ve Puant tarife dilimlerine göre şebekeden net aktif güç grafiği"
       >
-        {/* Background Time-of-Use Tariff Bands (Gece 00-06, Gündüz 06-17, Puant 17-22, Gece 22-24) */}
+        {/* Layer 1: Background Time-of-Use Tariff Bands (Gece 00-06, Gündüz 06-17, Puant 17-22, Gece 22-24) */}
         {TARIFF_BANDS.map((band) => {
           const x = toX(band.startMinute);
           const bandWidth = toX(band.endMinute) - x;
@@ -316,19 +315,7 @@ export function PowerChart({
           );
         })}
 
-        {/* Vertical Tariff Boundary Dividers at 06:00, 17:00, 22:00 */}
-        {[360, 1020, 1320].map((boundaryMinute) => (
-          <line
-            key={boundaryMinute}
-            x1={toX(boundaryMinute)}
-            y1={padTop}
-            x2={toX(boundaryMinute)}
-            y2={padTop + plotHeight}
-            className="tariff-boundary"
-          />
-        ))}
-
-        {/* Horizontal Reference Grid */}
+        {/* Layer 2: Horizontal Reference Grid & Axes */}
         <line x1={padLeft} y1={padTop} x2={width - padRight} y2={padTop} className="grid-line" />
         <line
           x1={padLeft}
@@ -356,7 +343,7 @@ export function PowerChart({
           </text>
         ) : null}
 
-        {/* X-Axis Tariff Boundary & Reference Labels */}
+        {/* X-Axis Tariff Boundary Labels (00:00 — 06:00 — 17:00 — 22:00 — 24:00) */}
         {TARIFF_AXIS_TICKS.map((tick) => (
           <g key={tick.minute}>
             <line
@@ -369,7 +356,7 @@ export function PowerChart({
             <text
               x={toX(tick.minute)}
               y={padTop + plotHeight + 19}
-              textAnchor={tick.minute === 0 ? "start" : "middle"}
+              textAnchor={tick.minute === 0 ? "start" : tick.minute === 1440 ? "end" : "middle"}
               className="axis-text"
             >
               {tick.label}
@@ -377,36 +364,47 @@ export function PowerChart({
           </g>
         ))}
 
-        {/* Three Derived Tariff Series (Gece / Gündüz / Puant) */}
-        {periodOrder.map((period) =>
-          segmentsByPeriod[period].map((segment, segIdx) => {
-            if (segment.length >= 2) {
-              const coords = segment
-                .map((pt) => `${toX(pt.minute).toFixed(2)},${toY(pt.value).toFixed(2)}`)
-                .join(" ");
-              return (
-                <polyline
-                  key={`${period}-${segIdx}`}
-                  points={coords}
-                  className={`power-line-${period}`}
-                />
-              );
-            }
-            const single = segment[0];
-            return single ? (
-              <circle
-                key={`${period}-${segIdx}`}
-                cx={toX(single.minute)}
-                cy={toY(single.value)}
-                r="3.5"
-                className={`power-dot-${period}`}
+        {/* Layer 3: Thin Vertical Tariff Boundary Dividers at 06:00, 17:00, 22:00 */}
+        {TARIFF_BOUNDARIES.map((boundaryMinute) => (
+          <line
+            key={boundaryMinute}
+            x1={toX(boundaryMinute)}
+            y1={padTop}
+            x2={toX(boundaryMinute)}
+            y2={padTop + plotHeight}
+            className="tariff-boundary"
+          />
+        ))}
+
+        {/* Layer 4: Continuous Tariff-Colored Power Segments (Gece / Gündüz / Puant) */}
+        {continuousSegments.map((segment, segIdx) => {
+          if (segment.points.length >= 2) {
+            const coords = segment.points
+              .map((pt) => `${toX(pt.minute).toFixed(2)},${toY(pt.value).toFixed(2)}`)
+              .join(" ");
+            return (
+              <polyline
+                key={`${segment.period}-${segIdx}`}
+                points={coords}
+                className={`power-line-${segment.period}`}
               />
-            ) : null;
-          }),
-        )}
+            );
+          }
+          const single = segment.points[0];
+          return single ? (
+            <circle
+              key={`${segment.period}-${segIdx}`}
+              cx={toX(single.minute)}
+              cy={toY(single.value)}
+              r="3.5"
+              className={`power-dot-${segment.period}`}
+            />
+          ) : null;
+        })}
 
         {batteryCoords ? <polyline points={batteryCoords} className="battery-line" /> : null}
 
+        {/* Layer 5: Measurement Markers & Pointer Interaction Layer */}
         {invalid.map((point) => (
           <circle
             key={point.minute}
@@ -417,7 +415,18 @@ export function PowerChart({
           />
         ))}
 
-        {/* Interactive Crosshair & Floating Tooltip */}
+        <rect
+          x={padLeft}
+          y={padTop}
+          width={plotWidth}
+          height={plotHeight}
+          className="chart-hit-area"
+          onMouseMove={updateHoveredFromPointer}
+          onClick={updateHoveredFromPointer}
+          onMouseLeave={() => setHoveredMinute(null)}
+        />
+
+        {/* Layer 6: Interactive Crosshair & Floating Tooltip */}
         {hoveredPoint ? (
           <g className="chart-tooltip-layer">
             <line
@@ -457,18 +466,6 @@ export function PowerChart({
             </g>
           </g>
         ) : null}
-
-        {/* Pointer Hit Target Overlay */}
-        <rect
-          x={padLeft}
-          y={padTop}
-          width={plotWidth}
-          height={plotHeight}
-          className="chart-hit-area"
-          onMouseMove={updateHoveredFromPointer}
-          onClick={updateHoveredFromPointer}
-          onMouseLeave={() => setHoveredMinute(null)}
-        />
       </svg>
 
       <div className="chart-footer">
@@ -530,7 +527,7 @@ export function App() {
   const [selectedRunId, setSelectedRunId] = useState("");
   const [dashboard, setDashboard] = useState<DashboardResponse>();
   const [series, setSeries] = useState<SeriesPoint[]>([]);
-  const [bucketMinutes, setBucketMinutes] = useState<15 | 60>(15);
+  const [bucketMinutes, setBucketMinutes] = useState<1 | 15 | 60>(15);
   const [showBatteryOverlay, setShowBatteryOverlay] = useState(true);
 
   const [eventPage, setEventPage] = useState(1);
@@ -576,7 +573,11 @@ export function App() {
     return (await response.json()) as T;
   }
 
-  async function loadRun(runId: string, bearerToken = token, resolution: 15 | 60 = bucketMinutes) {
+  async function loadRun(
+    runId: string,
+    bearerToken = token,
+    resolution: 1 | 15 | 60 = bucketMinutes,
+  ) {
     const [snapshot, timeline] = await Promise.all([
       requestJson<DashboardResponse>(
         `/api/v1/dashboard?runId=${encodeURIComponent(runId)}`,
@@ -1007,11 +1008,12 @@ export function App() {
                     <select
                       value={bucketMinutes}
                       onChange={(event) => {
-                        const value = Number(event.target.value) as 15 | 60;
+                        const value = Number(event.target.value) as 1 | 15 | 60;
                         setBucketMinutes(value);
                         if (selectedRunId) void loadRun(selectedRunId, token, value);
                       }}
                     >
+                      <option value={1}>1 dakika</option>
                       <option value={15}>15 dakika</option>
                       <option value={60}>Saatlik</option>
                     </select>
@@ -1023,6 +1025,7 @@ export function App() {
                 points={series}
                 day={activeRunMeta.day}
                 showBatteryOverlay={showBatteryOverlay}
+                bucketMinutes={bucketMinutes}
               />
             </section>
 

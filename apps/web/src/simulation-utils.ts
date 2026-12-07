@@ -52,20 +52,22 @@ export const TARIFF_BANDS: readonly TariffBand[] = [
   { id: "gece-2", period: "gece", label: "Gece", startMinute: 1320, endMinute: 1440 },
 ] as const;
 
+export const TARIFF_BOUNDARIES = [360, 1020, 1320] as const;
+
 export const TARIFF_AXIS_TICKS: ReadonlyArray<{ minute: number; label: string }> = [
   { minute: 0, label: "00:00" },
   { minute: 360, label: "06:00" },
-  { minute: 720, label: "12:00" },
   { minute: 1020, label: "17:00" },
   { minute: 1320, label: "22:00" },
+  { minute: 1440, label: "24:00" },
 ] as const;
 
 /**
- * Classifies a minute of day (`0..1439`, UTC+3 year-round Turkey multi-tariff)
+ * Classifies a minute of day (`0 <= minute < 1440`, UTC+3 year-round Turkey multi-tariff)
  * into `gece` (00:00–06:00, 22:00–24:00), `gunduz` (06:00–17:00), or `puant` (17:00–22:00).
  */
 export function classifyTariffPeriod(minute: number): TariffPeriodKey {
-  const normalized = ((Math.trunc(minute) % 1440) + 1440) % 1440;
+  const normalized = ((minute % 1440) + 1440) % 1440;
   if (normalized >= 360 && normalized < 1020) return "gunduz";
   if (normalized >= 1020 && normalized < 1320) return "puant";
   return "gece";
@@ -86,9 +88,6 @@ export interface TariffSeriesInputPoint {
 
 export interface TariffChartSeriesPoint extends TariffSeriesInputPoint {
   period: TariffPeriodKey;
-  gece: number | null;
-  gunduz: number | null;
-  puant: number | null;
 }
 
 export function buildTariffChartSeries<T extends TariffSeriesInputPoint>(
@@ -96,54 +95,184 @@ export function buildTariffChartSeries<T extends TariffSeriesInputPoint>(
 ): Array<T & TariffChartSeriesPoint> {
   return [...points]
     .sort((left, right) => left.minute - right.minute)
-    .map((point) => {
-      const period = classifyTariffPeriod(point.minute);
-      const value = point.active_power_w;
-      return {
-        ...point,
-        period,
-        gece: period === "gece" ? value : null,
-        gunduz: period === "gunduz" ? value : null,
-        puant: period === "puant" ? value : null,
-      };
-    });
+    .map((point) => ({
+      ...point,
+      period: classifyTariffPeriod(point.minute),
+    }));
 }
 
-export interface ChartSegmentPoint {
+export interface TariffSegmentVertex {
   minute: number;
-  measured_at: string;
   value: number;
   period: TariffPeriodKey;
+  interpolated: boolean;
+}
+
+export interface TariffPolylineSegment {
+  period: TariffPeriodKey;
+  points: TariffSegmentVertex[];
+}
+
+function inferSamplingCadence(
+  sortedPoints: ReadonlyArray<TariffSeriesInputPoint>,
+  explicitBucketMinutes?: 1 | 15 | 60,
+): number | null {
+  if (explicitBucketMinutes) return explicitBucketMinutes;
+  if (sortedPoints.length < 6) return null;
+
+  const diffCounts = new Map<number, number>();
+  let totalPositive = 0;
+  for (let i = 1; i < sortedPoints.length; i += 1) {
+    const prev = sortedPoints[i - 1];
+    const curr = sortedPoints[i];
+    if (!prev || !curr) continue;
+    const diff = Math.round((curr.minute - prev.minute) * 1000) / 1000;
+    if (diff > 0) {
+      totalPositive += 1;
+      diffCounts.set(diff, (diffCounts.get(diff) ?? 0) + 1);
+    }
+  }
+  if (totalPositive === 0) return null;
+
+  let modeDiff: number | null = null;
+  let modeCount = 0;
+  for (const [diff, count] of diffCounts.entries()) {
+    if (count > modeCount || (count === modeCount && modeDiff !== null && diff < modeDiff)) {
+      modeDiff = diff;
+      modeCount = count;
+    }
+  }
+  if (modeDiff !== null && modeDiff > 0 && modeDiff <= 60 && modeCount / totalPositive >= 0.5) {
+    return modeDiff;
+  }
+  return null;
+}
+
+function interpolateValue(
+  aMinute: number,
+  aValue: number,
+  bMinute: number,
+  bValue: number,
+  targetMinute: number,
+): number {
+  if (targetMinute === aMinute || bMinute === aMinute) return aValue;
+  if (targetMinute === bMinute) return bValue;
+  const ratio = (targetMinute - aMinute) / (bMinute - aMinute);
+  return aValue + ratio * (bValue - aValue);
 }
 
 /**
- * Splits a tariff series into contiguous non-null segments so separate intervals
- * (such as Gece 00:00–06:00 and Gece 22:00–24:00, or invalid gaps) are never bridged.
+ * Splits a chronological series into continuous tariff-colored segments joined cleanly at
+ * 06:00 (360), 17:00 (1020), and 22:00 (1320) boundaries while preserving real invalid/missing gaps.
  */
-export function extractContiguousPeriodSegments(
-  series: TariffChartSeriesPoint[],
-  period: TariffPeriodKey,
-): ChartSegmentPoint[][] {
-  const segments: ChartSegmentPoint[][] = [];
-  let current: ChartSegmentPoint[] = [];
+export function buildContinuousTariffSegments(
+  points: ReadonlyArray<TariffSeriesInputPoint>,
+  options?: { bucketMinutes?: 1 | 15 | 60 | undefined },
+): TariffPolylineSegment[] {
+  const sorted = [...points].sort((left, right) => left.minute - right.minute);
+  if (sorted.length === 0) return [];
 
-  for (const point of series) {
-    const value = point[period];
-    if (value !== null && Number.isFinite(value)) {
-      current.push({
-        minute: point.minute,
-        measured_at: point.measured_at,
-        value,
-        period,
-      });
-    } else if (current.length > 0) {
-      segments.push(current);
-      current = [];
+  const cadence = inferSamplingCadence(sorted, options?.bucketMinutes);
+
+  // Step 1: Partition chronological series into maximal gap-free runs of finite valid measurements.
+  type ValidPoint = { minute: number; value: number };
+  const validRuns: ValidPoint[][] = [];
+  let currentRun: ValidPoint[] = [];
+
+  for (const pt of sorted) {
+    const isValid = pt.active_power_w !== null && Number.isFinite(pt.active_power_w);
+    if (!isValid) {
+      if (currentRun.length > 0) {
+        validRuns.push(currentRun);
+        currentRun = [];
+      }
+      continue;
+    }
+
+    const validPt: ValidPoint = { minute: pt.minute, value: pt.active_power_w as number };
+    const prevPt = currentRun.at(-1);
+    if (prevPt && cadence !== null && validPt.minute - prevPt.minute > cadence * 1.5) {
+      validRuns.push(currentRun);
+      currentRun = [validPt];
+    } else if (!prevPt || validPt.minute !== prevPt.minute) {
+      currentRun.push(validPt);
+    } else {
+      currentRun[currentRun.length - 1] = validPt;
     }
   }
-  if (current.length > 0) {
-    segments.push(current);
+  if (currentRun.length > 0) {
+    validRuns.push(currentRun);
   }
+
+  // Step 2: Geometrically split each contiguous valid run at exact tariff boundaries without gaps.
+  const segments: TariffPolylineSegment[] = [];
+
+  for (const run of validRuns) {
+    if (run.length === 1) {
+      const single = run[0];
+      if (single) {
+        segments.push({
+          period: classifyTariffPeriod(single.minute),
+          points: [
+            {
+              minute: single.minute,
+              value: single.value,
+              period: classifyTariffPeriod(single.minute),
+              interpolated: false,
+            },
+          ],
+        });
+      }
+      continue;
+    }
+
+    let activeSegment: TariffPolylineSegment | null = null;
+
+    for (let i = 0; i < run.length - 1; i += 1) {
+      const start = run[i];
+      const end = run[i + 1];
+      if (!start || !end || end.minute <= start.minute) continue;
+
+      const innerBoundaries = TARIFF_BOUNDARIES.filter(
+        (boundary) => boundary > start.minute && boundary < end.minute,
+      );
+      const stops = [start.minute, ...innerBoundaries, end.minute];
+
+      for (let j = 0; j < stops.length - 1; j += 1) {
+        const m0 = stops[j];
+        const m1 = stops[j + 1];
+        if (m0 === undefined || m1 === undefined || m1 <= m0) continue;
+
+        const v0 = interpolateValue(start.minute, start.value, end.minute, end.value, m0);
+        const v1 = interpolateValue(start.minute, start.value, end.minute, end.value, m1);
+        const edgePeriod = classifyTariffPeriod((m0 + m1) / 2);
+
+        const vertex0: TariffSegmentVertex = {
+          minute: m0,
+          value: v0,
+          period: edgePeriod,
+          interpolated: m0 !== start.minute && m0 !== end.minute,
+        };
+        const vertex1: TariffSegmentVertex = {
+          minute: m1,
+          value: v1,
+          period: edgePeriod,
+          interpolated: m1 !== start.minute && m1 !== end.minute,
+        };
+
+        if (activeSegment && activeSegment.period === edgePeriod) {
+          activeSegment.points.push(vertex1);
+        } else {
+          activeSegment = {
+            period: edgePeriod,
+            points: [vertex0, vertex1],
+          };
+          segments.push(activeSegment);
+        }
+      }
+    }
+  }
+
   return segments;
 }
 

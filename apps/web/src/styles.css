@@ -17,6 +17,11 @@
   --border: #dad6cd;
   --chart-grid: #e4e0d8;
 
+  --tariff-gece: #4a6b7c;
+  --tariff-gunduz: #24483e;
+  --tariff-puant: #b47542;
+  --battery-line: #6d7b5d;
+
   --success: #28754c;
   --success-soft: #e4efe8;
   --warning: #a86b20;
@@ -644,17 +649,70 @@ button.btn-danger-outline:disabled {
   font-variant-numeric: tabular-nums;
 }
 
-.power-line {
+.tariff-band.band-gece {
+  fill: var(--tariff-gece);
+  fill-opacity: 0.1;
+}
+
+.tariff-band.band-gunduz {
+  fill: var(--tariff-gunduz);
+  fill-opacity: 0.08;
+}
+
+.tariff-band.band-puant {
+  fill: var(--tariff-puant);
+  fill-opacity: 0.14;
+}
+
+.band-label {
+  fill: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.tariff-boundary {
+  stroke: var(--border);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.power-line-gece {
   fill: none;
-  stroke: var(--brand);
+  stroke: var(--tariff-gece);
+  stroke-width: 2.3;
+  vector-effect: non-scaling-stroke;
+}
+
+.power-line-gunduz {
+  fill: none;
+  stroke: var(--tariff-gunduz);
   stroke-width: 2.4;
   vector-effect: non-scaling-stroke;
 }
 
+.power-line-puant {
+  fill: none;
+  stroke: var(--tariff-puant);
+  stroke-width: 2.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.power-dot-gece {
+  fill: var(--tariff-gece);
+}
+
+.power-dot-gunduz {
+  fill: var(--tariff-gunduz);
+}
+
+.power-dot-puant {
+  fill: var(--tariff-puant);
+}
+
 .battery-line {
   fill: none;
-  stroke: var(--accent);
-  stroke-width: 2;
+  stroke: var(--battery-line);
+  stroke-width: 1.9;
   stroke-dasharray: 5 3;
   vector-effect: non-scaling-stroke;
 }
@@ -663,18 +721,65 @@ button.btn-danger-outline:disabled {
   fill: var(--warning);
 }
 
-.chart-footer {
-  display: grid;
-  gap: 0.5rem;
+.chart-hit-area {
+  fill: transparent;
+  cursor: crosshair;
 }
 
-.chart-labels {
-  display: flex;
-  justify-content: space-between;
-  padding-left: 3.5rem;
-  color: var(--text-secondary);
-  font-size: 0.75rem;
-  font-variant-numeric: tabular-nums;
+.chart-tooltip-layer {
+  pointer-events: none;
+}
+
+.tooltip-crosshair {
+  stroke: var(--text-secondary);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.tooltip-point-gece {
+  fill: var(--tariff-gece);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.tooltip-point-gunduz {
+  fill: var(--tariff-gunduz);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.tooltip-point-puant {
+  fill: var(--tariff-puant);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.tooltip-box {
+  fill: var(--surface);
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.tooltip-title {
+  fill: var(--text-primary);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.tooltip-value {
+  fill: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.tooltip-sub {
+  fill: var(--text-secondary);
+  font-size: 11px;
+}
+
+.chart-footer {
+  display: grid;
+  gap: 0.45rem;
 }
 
 .chart-legend {
@@ -694,16 +799,24 @@ button.btn-danger-outline:disabled {
 .legend-swatch {
   display: inline-block;
   width: 0.95rem;
-  height: 0.22rem;
+  height: 0.24rem;
   border-radius: 2px;
 }
 
-.legend-swatch.power {
-  background-color: var(--brand);
+.legend-swatch.gece {
+  background-color: var(--tariff-gece);
+}
+
+.legend-swatch.gunduz {
+  background-color: var(--tariff-gunduz);
+}
+
+.legend-swatch.puant {
+  background-color: var(--tariff-puant);
 }
 
 .legend-swatch.battery {
-  background-color: var(--accent);
+  background-color: var(--battery-line);
 }
 
 .legend-swatch.invalid {
@@ -711,6 +824,12 @@ button.btn-danger-outline:disabled {
   height: 0.55rem;
   border-radius: 50%;
   background-color: var(--warning);
+}
+
+.chart-hover-readout {
+  margin: 0.15rem 0 0;
+  color: var(--text-secondary);
+  font-size: 0.84rem;
 }
 
 .warning-text {
@@ -900,9 +1019,6 @@ button.btn-danger-outline:disabled {
   }
   .token-input-row {
     flex-direction: column;
-  }
-  .chart-labels {
-    padding-left: 0;
   }
 }
 

@@ -35,6 +35,118 @@ export interface SimulationEventItem {
 
 export type PageSize = 10 | 20 | 50;
 
+export type TariffPeriodKey = "gece" | "gunduz" | "puant";
+
+export interface TariffBand {
+  id: string;
+  period: TariffPeriodKey;
+  label: string;
+  startMinute: number;
+  endMinute: number;
+}
+
+export const TARIFF_BANDS: readonly TariffBand[] = [
+  { id: "gece-1", period: "gece", label: "Gece", startMinute: 0, endMinute: 360 },
+  { id: "gunduz", period: "gunduz", label: "Gündüz", startMinute: 360, endMinute: 1020 },
+  { id: "puant", period: "puant", label: "Puant", startMinute: 1020, endMinute: 1320 },
+  { id: "gece-2", period: "gece", label: "Gece", startMinute: 1320, endMinute: 1440 },
+] as const;
+
+export const TARIFF_AXIS_TICKS: ReadonlyArray<{ minute: number; label: string }> = [
+  { minute: 0, label: "00:00" },
+  { minute: 360, label: "06:00" },
+  { minute: 720, label: "12:00" },
+  { minute: 1020, label: "17:00" },
+  { minute: 1320, label: "22:00" },
+] as const;
+
+/**
+ * Classifies a minute of day (`0..1439`, UTC+3 year-round Turkey multi-tariff)
+ * into `gece` (00:00–06:00, 22:00–24:00), `gunduz` (06:00–17:00), or `puant` (17:00–22:00).
+ */
+export function classifyTariffPeriod(minute: number): TariffPeriodKey {
+  const normalized = ((Math.trunc(minute) % 1440) + 1440) % 1440;
+  if (normalized >= 360 && normalized < 1020) return "gunduz";
+  if (normalized >= 1020 && normalized < 1320) return "puant";
+  return "gece";
+}
+
+export function tariffPeriodLabel(period: TariffPeriodKey): string {
+  if (period === "gunduz") return "Gündüz";
+  if (period === "puant") return "Puant";
+  return "Gece";
+}
+
+export interface TariffSeriesInputPoint {
+  minute: number;
+  measured_at: string;
+  active_power_w: number | null;
+  battery_power_w: number | null;
+}
+
+export interface TariffChartSeriesPoint extends TariffSeriesInputPoint {
+  period: TariffPeriodKey;
+  gece: number | null;
+  gunduz: number | null;
+  puant: number | null;
+}
+
+export function buildTariffChartSeries<T extends TariffSeriesInputPoint>(
+  points: T[],
+): Array<T & TariffChartSeriesPoint> {
+  return [...points]
+    .sort((left, right) => left.minute - right.minute)
+    .map((point) => {
+      const period = classifyTariffPeriod(point.minute);
+      const value = point.active_power_w;
+      return {
+        ...point,
+        period,
+        gece: period === "gece" ? value : null,
+        gunduz: period === "gunduz" ? value : null,
+        puant: period === "puant" ? value : null,
+      };
+    });
+}
+
+export interface ChartSegmentPoint {
+  minute: number;
+  measured_at: string;
+  value: number;
+  period: TariffPeriodKey;
+}
+
+/**
+ * Splits a tariff series into contiguous non-null segments so separate intervals
+ * (such as Gece 00:00–06:00 and Gece 22:00–24:00, or invalid gaps) are never bridged.
+ */
+export function extractContiguousPeriodSegments(
+  series: TariffChartSeriesPoint[],
+  period: TariffPeriodKey,
+): ChartSegmentPoint[][] {
+  const segments: ChartSegmentPoint[][] = [];
+  let current: ChartSegmentPoint[] = [];
+
+  for (const point of series) {
+    const value = point[period];
+    if (value !== null && Number.isFinite(value)) {
+      current.push({
+        minute: point.minute,
+        measured_at: point.measured_at,
+        value,
+        period,
+      });
+    } else if (current.length > 0) {
+      segments.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) {
+    segments.push(current);
+  }
+  return segments;
+}
+
 export function parseTimezoneOffsetMinutes(timezone?: string | null): number {
   if (!timezone) return 180; // Default Contract 1.0 +03:00
   const match = /^([+-])(\d{2}):(\d{2})$/.exec(timezone.trim());

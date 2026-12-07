@@ -1,13 +1,19 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent, type MouseEvent } from "react";
 import {
+  buildTariffChartSeries,
+  extractContiguousPeriodSegments,
   formatApiErrorMessage,
   formatCalendarDay,
   formatRunPrimaryTime,
   formatRunTimestamp,
   paginateEvents,
+  TARIFF_AXIS_TICKS,
+  TARIFF_BANDS,
+  tariffPeriodLabel,
   type PageSize,
   type SimulationEventItem,
   type SimulationRun,
+  type TariffPeriodKey,
 } from "./simulation-utils";
 
 interface SessionInfo {
@@ -151,7 +157,7 @@ function MetricCard({ title, value, unit, note, statusStyle }: MetricCardProps) 
   );
 }
 
-function PowerChart({
+export function PowerChart({
   points,
   day,
   showBatteryOverlay,
@@ -160,7 +166,14 @@ function PowerChart({
   day?: string;
   showBatteryOverlay: boolean;
 }) {
-  const usable = points.filter((point) => point.active_power_w !== null);
+  const [hoveredMinute, setHoveredMinute] = useState<number | null>(null);
+
+  const tariffSeries = useMemo(() => buildTariffChartSeries(points), [points]);
+  const usable = useMemo(
+    () => tariffSeries.filter((point) => point.active_power_w !== null),
+    [tariffSeries],
+  );
+
   if (usable.length < 2) {
     return (
       <div className="empty-inline">
@@ -179,20 +192,27 @@ function PowerChart({
   const range = maxVal - minVal || 1;
 
   const padLeft = 58;
-  const padRight = 16;
-  const padTop = 18;
-  const padBottom = 28;
+  const padRight = 18;
+  const padTop = 24;
+  const padBottom = 34;
   const width = 1000;
-  const height = 264;
+  const height = 278;
   const plotWidth = width - padLeft - padRight;
   const plotHeight = height - padTop - padBottom;
 
-  const toX = (minute: number) => padLeft + (minute / 1439) * plotWidth;
+  const toX = (minute: number) =>
+    padLeft + (Math.max(0, Math.min(1440, minute)) / 1440) * plotWidth;
   const toY = (val: number) => padTop + plotHeight - ((val - minVal) / range) * plotHeight;
 
-  const gridCoords = usable
-    .map((point) => `${toX(point.minute).toFixed(2)},${toY(point.active_power_w ?? 0).toFixed(2)}`)
-    .join(" ");
+  const periodOrder: TariffPeriodKey[] = ["gece", "gunduz", "puant"];
+  const segmentsByPeriod: Record<
+    TariffPeriodKey,
+    ReturnType<typeof extractContiguousPeriodSegments>
+  > = {
+    gece: extractContiguousPeriodSegments(tariffSeries, "gece"),
+    gunduz: extractContiguousPeriodSegments(tariffSeries, "gunduz"),
+    puant: extractContiguousPeriodSegments(tariffSeries, "puant"),
+  };
 
   const batteryCoords =
     showBatteryOverlay && hasBatteryData
@@ -213,6 +233,39 @@ function PowerChart({
   const minPower = Math.min(...gridValues);
   const firstPoint = usable[0];
   const lastPoint = usable.at(-1);
+
+  const hoveredPoint =
+    hoveredMinute !== null ? usable.find((point) => point.minute === hoveredMinute) : undefined;
+
+  function updateHoveredFromPointer(event: MouseEvent<SVGRectElement>) {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (bounds.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+    const approxMinute = ratio * 1440;
+    let nearest = usable[0];
+    let bestDistance = Infinity;
+    for (const candidate of usable) {
+      const distance = Math.abs(candidate.minute - approxMinute);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        nearest = candidate;
+      }
+    }
+    if (nearest) setHoveredMinute(nearest.minute);
+  }
+
+  const tooltipWidth = 216;
+  const tooltipHeight = showBatteryOverlay && hoveredPoint?.battery_power_w !== null ? 64 : 48;
+  const hoveredX = hoveredPoint ? toX(hoveredPoint.minute) : 0;
+  const hoveredY = hoveredPoint ? toY(hoveredPoint.active_power_w ?? 0) : 0;
+  const tipX =
+    hoveredX + tooltipWidth + 14 > width - padRight
+      ? Math.max(padLeft + 4, hoveredX - tooltipWidth - 12)
+      : hoveredX + 12;
+  const tipY = Math.max(
+    padTop + 6,
+    Math.min(padTop + plotHeight - tooltipHeight - 6, hoveredY - 24),
+  );
 
   return (
     <div className="chart-wrap">
@@ -236,11 +289,46 @@ function PowerChart({
           </span>
         ) : null}
       </div>
+
       <svg
         viewBox={`0 0 ${width} ${height}`}
         role="img"
-        aria-label="Seçilen günün şebekeden net aktif güç grafiği"
+        aria-label="Seçilen günün Gece, Gündüz ve Puant tarife dilimlerine göre şebekeden net aktif güç grafiği"
       >
+        {/* Background Time-of-Use Tariff Bands (Gece 00-06, Gündüz 06-17, Puant 17-22, Gece 22-24) */}
+        {TARIFF_BANDS.map((band) => {
+          const x = toX(band.startMinute);
+          const bandWidth = toX(band.endMinute) - x;
+          const centerX = x + bandWidth / 2;
+          return (
+            <g key={band.id}>
+              <rect
+                x={x}
+                y={padTop}
+                width={bandWidth}
+                height={plotHeight}
+                className={`tariff-band band-${band.period}`}
+              />
+              <text x={centerX} y={padTop + 14} textAnchor="middle" className="band-label">
+                {band.label}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Vertical Tariff Boundary Dividers at 06:00, 17:00, 22:00 */}
+        {[360, 1020, 1320].map((boundaryMinute) => (
+          <line
+            key={boundaryMinute}
+            x1={toX(boundaryMinute)}
+            y1={padTop}
+            x2={toX(boundaryMinute)}
+            y2={padTop + plotHeight}
+            className="tariff-boundary"
+          />
+        ))}
+
+        {/* Horizontal Reference Grid */}
         <line x1={padLeft} y1={padTop} x2={width - padRight} y2={padTop} className="grid-line" />
         <line
           x1={padLeft}
@@ -252,6 +340,7 @@ function PowerChart({
         <line x1={padLeft} y1={zeroY} x2={width - padRight} y2={zeroY} className="axis" />
         <line x1={padLeft} y1={padTop} x2={padLeft} y2={padTop + plotHeight} className="axis" />
 
+        {/* Y-Axis Labels */}
         <text x={padLeft - 8} y={padTop + 4} textAnchor="end" className="axis-text">
           {formatNumber(maxVal, 0)} W
         </text>
@@ -267,29 +356,132 @@ function PowerChart({
           </text>
         ) : null}
 
-        <polyline points={gridCoords} className="power-line" />
+        {/* X-Axis Tariff Boundary & Reference Labels */}
+        {TARIFF_AXIS_TICKS.map((tick) => (
+          <g key={tick.minute}>
+            <line
+              x1={toX(tick.minute)}
+              y1={padTop + plotHeight}
+              x2={toX(tick.minute)}
+              y2={padTop + plotHeight + 4}
+              className="axis"
+            />
+            <text
+              x={toX(tick.minute)}
+              y={padTop + plotHeight + 19}
+              textAnchor={tick.minute === 0 ? "start" : "middle"}
+              className="axis-text"
+            >
+              {tick.label}
+            </text>
+          </g>
+        ))}
+
+        {/* Three Derived Tariff Series (Gece / Gündüz / Puant) */}
+        {periodOrder.map((period) =>
+          segmentsByPeriod[period].map((segment, segIdx) => {
+            if (segment.length >= 2) {
+              const coords = segment
+                .map((pt) => `${toX(pt.minute).toFixed(2)},${toY(pt.value).toFixed(2)}`)
+                .join(" ");
+              return (
+                <polyline
+                  key={`${period}-${segIdx}`}
+                  points={coords}
+                  className={`power-line-${period}`}
+                />
+              );
+            }
+            const single = segment[0];
+            return single ? (
+              <circle
+                key={`${period}-${segIdx}`}
+                cx={toX(single.minute)}
+                cy={toY(single.value)}
+                r="3.5"
+                className={`power-dot-${period}`}
+              />
+            ) : null;
+          }),
+        )}
+
         {batteryCoords ? <polyline points={batteryCoords} className="battery-line" /> : null}
+
         {invalid.map((point) => (
           <circle
             key={point.minute}
             cx={toX(point.minute)}
-            cy={padTop + plotHeight + 12}
-            r="4.5"
+            cy={padTop + plotHeight + 10}
+            r="4"
             className="invalid-point"
           />
         ))}
+
+        {/* Interactive Crosshair & Floating Tooltip */}
+        {hoveredPoint ? (
+          <g className="chart-tooltip-layer">
+            <line
+              x1={hoveredX}
+              y1={padTop}
+              x2={hoveredX}
+              y2={padTop + plotHeight}
+              className="tooltip-crosshair"
+            />
+            <circle
+              cx={hoveredX}
+              cy={hoveredY}
+              r="5"
+              className={`tooltip-point-${hoveredPoint.period}`}
+            />
+            <g transform={`translate(${tipX.toFixed(1)}, ${tipY.toFixed(1)})`}>
+              <rect
+                x="0"
+                y="0"
+                width={tooltipWidth}
+                height={tooltipHeight}
+                rx="6"
+                className="tooltip-box"
+              />
+              <text x="10" y="18" className="tooltip-title">
+                Saat {formatMinuteOfDay(hoveredPoint.minute)} ·{" "}
+                {tariffPeriodLabel(hoveredPoint.period)}
+              </text>
+              <text x="10" y="36" className="tooltip-value">
+                Şebeke gücü: {formatNumber(hoveredPoint.active_power_w, 2)} W
+              </text>
+              {showBatteryOverlay && hoveredPoint.battery_power_w !== null ? (
+                <text x="10" y="53" className="tooltip-sub">
+                  Batarya: {formatNumber(hoveredPoint.battery_power_w, 2)} W
+                </text>
+              ) : null}
+            </g>
+          </g>
+        ) : null}
+
+        {/* Pointer Hit Target Overlay */}
+        <rect
+          x={padLeft}
+          y={padTop}
+          width={plotWidth}
+          height={plotHeight}
+          className="chart-hit-area"
+          onMouseMove={updateHoveredFromPointer}
+          onClick={updateHoveredFromPointer}
+          onMouseLeave={() => setHoveredMinute(null)}
+        />
       </svg>
+
       <div className="chart-footer">
-        <div className="chart-labels" aria-hidden="true">
-          <span>00:00</span>
-          <span>06:00</span>
-          <span>12:00</span>
-          <span>18:00</span>
-          <span>24:00</span>
-        </div>
-        <div className="chart-legend">
+        <div className="chart-legend" aria-label="Tarife dilimleri ve grafik açıklaması">
           <span className="legend-item">
-            <span className="legend-swatch power" aria-hidden="true" /> Şebeke net aktif gücü (W)
+            <span className="legend-swatch gece" aria-hidden="true" /> Gece (00:00–06:00,
+            22:00–24:00)
+          </span>
+          <span className="legend-item">
+            <span className="legend-swatch gunduz" aria-hidden="true" /> Gündüz (06:00–17:00)
+          </span>
+          <span className="legend-item">
+            <span className="legend-swatch puant" aria-hidden="true" /> Puant (17:00–22:00)
           </span>
           {batteryCoords ? (
             <span className="legend-item">
@@ -304,6 +496,13 @@ function PowerChart({
             </span>
           ) : null}
         </div>
+        {hoveredPoint ? (
+          <p className="chart-hover-readout tabular" role="status">
+            <strong>Seçili nokta:</strong> {formatMinuteOfDay(hoveredPoint.minute)} ·{" "}
+            {formatNumber(hoveredPoint.active_power_w, 2)} W · Tarife:{" "}
+            <strong>{tariffPeriodLabel(hoveredPoint.period)}</strong>
+          </p>
+        ) : null}
       </div>
     </div>
   );
@@ -789,9 +988,9 @@ export function App() {
             <section id="power-section" className="card" aria-labelledby="consumption-title">
               <div className="section-header-bar">
                 <div>
-                  <h2 id="consumption-title">Şebekeden net aktif güç ve tüketim profili</h2>
+                  <h2 id="consumption-title">Şebekeden net aktif güç ve tarife dilimleri</h2>
                   <p className="section-subtitle">
-                    Gün içi net şebeke gücü ve isteğe bağlı batarya güç eğrisi
+                    Gece, Gündüz ve Puant dilimlerine ayrılmış gün içi net şebeke gücü
                   </p>
                 </div>
                 <div className="chart-controls">
@@ -820,6 +1019,7 @@ export function App() {
                 </div>
               </div>
               <PowerChart
+                key={`${selectedRunId || "active"}-${bucketMinutes}`}
                 points={series}
                 day={activeRunMeta.day}
                 showBatteryOverlay={showBatteryOverlay}

@@ -1,9 +1,15 @@
-import { useMemo, useState, type FormEvent, type MouseEvent } from "react";
+import { useMemo, useState, useSyncExternalStore, type FormEvent, type MouseEvent } from "react";
+import {
+  createHanSessionController,
+  DEFAULT_SCENARIOS,
+  type HanSessionController,
+  type SeriesPoint,
+  type SyntheticScenarioOption,
+} from "./session-controller";
 import {
   buildContinuousTariffSegments,
   buildTariffChartSeries,
   computeBatterySocSummary,
-  formatApiErrorMessage,
   formatCalendarDay,
   formatRunPrimaryTime,
   formatRunTimestamp,
@@ -14,112 +20,10 @@ import {
   tariffPeriodLabel,
   type BatterySocSummary,
   type PageSize,
-  type SimulationEventItem,
-  type SimulationRun,
   type SocPeriodStats,
 } from "./simulation-utils";
 
-interface SessionInfo {
-  authenticated: boolean;
-  actorId: string;
-  role: "viewer" | "operator" | "admin";
-  canImport: boolean;
-  canControlRelay: boolean;
-}
-
-export interface SyntheticScenarioOption {
-  id: "demonstration" | "overload_protection" | "grid_outage_voltage" | "normal_day";
-  label: string;
-  description: string;
-}
-
-export const DEFAULT_SCENARIOS: readonly SyntheticScenarioOption[] = [
-  {
-    id: "demonstration",
-    label: "Tam Gün Gösteri Testi",
-    description:
-      "Şebeke kesintisi, aşırı güç kilidi, yeniden bağlantı ret/kabul, gerilim dalgalanması ve kullanıcı kesmesi (12 olay).",
-  },
-  {
-    id: "overload_protection",
-    label: "Aşırı Güç ve Koruma Kilidi",
-    description:
-      "Akşam puantta 4000 W sınırını aşan yüklerle aşırı güç uyarısı, röle açma ve yeniden bağlanma kontrolü (6 olay).",
-  },
-  {
-    id: "grid_outage_voltage",
-    label: "Şebeke Kesintisi ve Gerilim Kalitesi",
-    description:
-      "Planlı/plansız şebeke kesintileri ile 207–253 V dışı gerilim düşümü ve yükselmesi senaryosu (8 olay).",
-  },
-  {
-    id: "normal_day",
-    label: "Normal Gün (Bataryalı Dengeleme)",
-    description:
-      "Gece T3 şarj ve akşam T2 deşarj ile aşırı güç sınırının altında kalan olağan günlük tüketim profili (0 olay).",
-  },
-] as const;
-
-interface DashboardResponse {
-  dataStatus: string;
-  trustedPhysicalMeterData: boolean;
-  run?: SimulationRun & { meter_id?: string; schema_version?: string };
-  meter?: { id?: string; relay_state?: string; grid_state?: string; overload_active?: number };
-  measurement?: {
-    measured_at?: string;
-    valid?: number;
-    voltage_rms_v?: number;
-    current_rms_a?: number;
-    active_power_w?: number;
-    reactive_power_var?: number;
-    apparent_power_va?: number;
-    cos_phi?: number;
-    true_power_factor?: number;
-    relay_closed?: 0 | 1;
-    relay_command?: 0 | 1;
-    total_energy_kwh?: number;
-    t1_kwh?: number;
-    t2_kwh?: number;
-    t3_kwh?: number;
-    inductive_kvarh?: number;
-    capacitive_kvarh?: number;
-    battery_power_w?: number;
-    state_of_charge?: number;
-    battery_mode?: number;
-  };
-  energy?: {
-    total_kwh?: number;
-    total_active_kwh?: number;
-    t1_kwh?: number;
-    t2_kwh?: number;
-    t3_kwh?: number;
-    inductive_kvarh?: number;
-    capacitive_kvarh?: number;
-  };
-  billing?: {
-    excluded_net_export_wh?: number;
-    tariff?: {
-      name?: string;
-      demonstration?: boolean;
-      pricesMicroliraPerKWh?: { t1?: number; t2?: number; t3?: number; distribution?: number };
-    };
-    bill?: { totalMicrolira?: number; demonstration?: boolean; tariffId?: string };
-  };
-  events?: SimulationEventItem[];
-  batterySoc?: BatterySocSummary;
-}
-
-interface SeriesPoint {
-  minute: number;
-  measured_at: string;
-  valid_count: number;
-  invalid_count: number;
-  active_power_w: number | null;
-  interval_energy_kwh: number;
-  battery_power_w: number | null;
-  state_of_charge: number | null;
-  overload_warning: number;
-}
+export { DEFAULT_SCENARIOS, type SyntheticScenarioOption };
 
 function formatNumber(value: number | undefined | null, digits = 2): string | undefined {
   if (value === undefined || value === null || !Number.isFinite(value)) return undefined;
@@ -679,216 +583,51 @@ export function BatteryManagementCard({
   );
 }
 
-class ApiClientError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string | undefined,
-    message: string,
-  ) {
-    super(message);
-    this.name = "ApiClientError";
-  }
-}
-
-export function App() {
-  const [token, setToken] = useState("");
-  const [tokenDraft, setTokenDraft] = useState("");
-  const [showTokenEditor, setShowTokenEditor] = useState(false);
-  const [connected, setConnected] = useState(false);
-  const [session, setSession] = useState<SessionInfo>();
-
-  const [runs, setRuns] = useState<SimulationRun[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState("");
-  const [dashboard, setDashboard] = useState<DashboardResponse>();
-  const [series, setSeries] = useState<SeriesPoint[]>([]);
-  const [bucketMinutes, setBucketMinutes] = useState<1 | 15 | 60>(15);
-  const [showBatteryOverlay, setShowBatteryOverlay] = useState(true);
-
-  const [scenarios, setScenarios] = useState<SyntheticScenarioOption[]>([...DEFAULT_SCENARIOS]);
-  const [selectedScenario, setSelectedScenario] =
-    useState<SyntheticScenarioOption["id"]>("demonstration");
-  const [creatingTest, setCreatingTest] = useState(false);
-
-  const [eventPage, setEventPage] = useState(1);
-  const [eventPageSize, setEventPageSize] = useState<PageSize>(10);
-
-  const [loading, setLoading] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string>();
-  const [error, setError] = useState<string>();
-
-  async function requestJson<T>(url: string, bearerToken: string, init?: RequestInit): Promise<T> {
-    let response: Response;
-    try {
-      response = await fetch(`http://127.0.0.1:3000${url}`, {
-        ...init,
-        headers: {
-          authorization: `Bearer ${bearerToken}`,
-          ...(init?.headers ?? {}),
-        },
-      });
-    } catch {
-      throw new ApiClientError(
-        0,
-        "NETWORK_ERROR",
-        "API sunucusuna (http://127.0.0.1:3000) bağlanılamadı. Sunucunun çalıştığını ve sayfanın http://127.0.0.1:5173 üzerinden açıldığını doğrulayın.",
-      );
-    }
-    if (!response.ok) {
-      let code: string | undefined;
-      let rawMessage: string | undefined;
-      try {
-        const body = (await response.json()) as { error?: string; message?: string };
-        code = body.error;
-        rawMessage = body.message;
-      } catch {
-        // Ignore non-JSON error bodies
-      }
-      throw new ApiClientError(
-        response.status,
-        code,
-        formatApiErrorMessage(response.status, code, rawMessage),
-      );
-    }
-    return (await response.json()) as T;
-  }
-
-  async function loadRun(
-    runId: string,
-    bearerToken = token,
-    resolution: 1 | 15 | 60 = bucketMinutes,
-  ) {
-    const [snapshot, timeline] = await Promise.all([
-      requestJson<DashboardResponse>(
-        `/api/v1/dashboard?runId=${encodeURIComponent(runId)}`,
-        bearerToken,
-      ),
-      requestJson<{ measurements: SeriesPoint[] }>(
-        `/api/v1/simulation-runs/${encodeURIComponent(runId)}/measurements?bucketMinutes=${resolution}`,
-        bearerToken,
-      ),
-    ]);
-    setSelectedRunId(runId);
-    setEventPage(1);
-    setDashboard(snapshot);
-    setSeries(timeline.measurements);
-  }
-
-  async function refreshWorkspace(bearerToken = token, preferredRunId?: string) {
-    const [sessionInfo, runsResponse] = await Promise.all([
-      requestJson<SessionInfo>("/api/v1/session", bearerToken),
-      requestJson<{ runs: SimulationRun[] }>("/api/v1/simulation-runs", bearerToken),
-    ]);
-    setSession(sessionInfo);
-    setRuns(runsResponse.runs);
-    setConnected(true);
-
-    const scenariosFetch = requestJson<{ scenarios: SyntheticScenarioOption[] }>(
-      "/api/v1/synthetic-scenarios",
-      bearerToken,
-    )
-      .then((res) => {
-        if (res.scenarios?.length) setScenarios(res.scenarios);
-      })
-      .catch(() => {
-        // Keep default scenario definitions when unavailable
-      });
-
-    const target =
-      (preferredRunId
-        ? runsResponse.runs.find((run) => run.run_id === preferredRunId)
-        : undefined) ??
-      runsResponse.runs.find((run) => run.active === 1) ??
-      runsResponse.runs[0];
-    if (target) {
-      await Promise.all([loadRun(target.run_id, bearerToken, bucketMinutes), scenariosFetch]);
-    } else {
-      await scenariosFetch;
-      setSelectedRunId("");
-      setSeries([]);
-      setEventPage(1);
-      setDashboard(await requestJson<DashboardResponse>("/api/v1/dashboard", bearerToken));
-    }
-  }
+export function App({ controller: providedController }: { controller?: HanSessionController }) {
+  const [defaultController] = useState(() => providedController ?? createHanSessionController());
+  const controller = providedController ?? defaultController;
+  const state = useSyncExternalStore(
+    controller.subscribe,
+    controller.getSnapshot,
+    controller.getSnapshot,
+  );
+  const {
+    tokenDraft,
+    showTokenEditor,
+    connected,
+    session,
+    runs,
+    selectedRunId,
+    dashboard,
+    series,
+    bucketMinutes,
+    showBatteryOverlay,
+    scenarios,
+    selectedScenario,
+    creatingTest,
+    eventPage,
+    eventPageSize,
+    loading,
+    statusMessage,
+    error,
+  } = state;
 
   async function handleConnect(event: FormEvent) {
     event.preventDefault();
-    const candidate = tokenDraft.trim();
-    if (!candidate) return;
-    setLoading(true);
-    setError(undefined);
-    setStatusMessage(undefined);
-    try {
-      await refreshWorkspace(candidate);
-      setToken(candidate);
-      setTokenDraft("");
-      setShowTokenEditor(false);
-    } catch (caught) {
-      if (!connected) {
-        setSession(undefined);
-      }
-      setError(caught instanceof Error ? caught.message : "Bağlantı kurulamadı.");
-    } finally {
-      setLoading(false);
-    }
+    await controller.connect();
   }
 
   function handleDisconnect() {
-    setToken("");
-    setTokenDraft("");
-    setConnected(false);
-    setShowTokenEditor(false);
-    setSession(undefined);
-    setRuns([]);
-    setSelectedRunId("");
-    setDashboard(undefined);
-    setSeries([]);
-    setEventPage(1);
-    setError(undefined);
-    setStatusMessage("Oturum sonlandırıldı ve yerel belirteç bellekten temizlendi.");
+    controller.disconnect();
   }
 
   async function handleRefresh() {
-    if (!token) return;
-    setLoading(true);
-    setError(undefined);
-    setStatusMessage(undefined);
-    try {
-      await refreshWorkspace(token, selectedRunId || undefined);
-      setStatusMessage("Simülasyon verileri güncellendi.");
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Veriler yenilenemedi.");
-    } finally {
-      setLoading(false);
-    }
+    await controller.refresh();
   }
 
   async function handleRunSyntheticTest(event: FormEvent) {
     event.preventDefault();
-    if (!token || creatingTest) return;
-    setCreatingTest(true);
-    setError(undefined);
-    setStatusMessage(undefined);
-    try {
-      const created = await requestJson<{
-        runId: string;
-        measurementCount: number;
-        eventCount: number;
-      }>("/api/v1/synthetic-runs", token, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          scenario: selectedScenario,
-        }),
-      });
-      await refreshWorkspace(token, created.runId);
-      setStatusMessage(
-        `Yeni test oluşturuldu ve yüklendi (${created.measurementCount} ölçüm, ${created.eventCount} olay).`,
-      );
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Sentetik test oluşturulamadı.");
-    } finally {
-      setCreatingTest(false);
-    }
+    await controller.runSyntheticTest();
   }
 
   const currentRun = dashboard?.run;
@@ -1008,10 +747,7 @@ export function App() {
               <button
                 type="button"
                 className="btn-secondary"
-                onClick={() => {
-                  setShowTokenEditor((prev) => !prev);
-                  setTokenDraft("");
-                }}
+                onClick={() => controller.toggleTokenEditor()}
               >
                 {showTokenEditor ? "İptal" : "Belirteci değiştir"}
               </button>
@@ -1050,7 +786,7 @@ export function App() {
                   autoComplete="off"
                   placeholder="Yerel erişim belirtecini yapıştırın"
                   value={tokenDraft}
-                  onChange={(event) => setTokenDraft(event.target.value)}
+                  onChange={(event) => controller.setTokenDraft(event.target.value)}
                   required
                 />
                 <button type="submit" disabled={loading || !tokenDraft.trim()}>
@@ -1100,7 +836,9 @@ export function App() {
             <h2>Sistemde henüz yüklü simülasyon verisi bulunmuyor</h2>
             <p>
               Yerel SQLite veritabanında görüntülenecek bir simülasyon çalıştırması kayıtlı değil.
-              Aşağıdaki alandan senaryo seçerek yeni bir test oluşturabilirsiniz.
+              {session?.canImport
+                ? " Aşağıdaki alandan senaryo seçerek yeni bir test oluşturabilirsiniz."
+                : " Salt okunur oturumda yeni test oluşturulamaz; veri yüklemek için operator veya admin belirteci ile bağlanın."}
             </p>
           </section>
         )}
@@ -1127,7 +865,9 @@ export function App() {
                     <select
                       value={selectedScenario}
                       onChange={(event) =>
-                        setSelectedScenario(event.target.value as SyntheticScenarioOption["id"])
+                        controller.setSelectedScenario(
+                          event.target.value as SyntheticScenarioOption["id"],
+                        )
                       }
                       disabled={creatingTest}
                     >
@@ -1292,7 +1032,7 @@ export function App() {
                     <input
                       type="checkbox"
                       checked={showBatteryOverlay}
-                      onChange={(event) => setShowBatteryOverlay(event.target.checked)}
+                      onChange={(event) => controller.setShowBatteryOverlay(event.target.checked)}
                     />
                     Batarya gücünü göster
                   </label>
@@ -1302,8 +1042,7 @@ export function App() {
                       value={bucketMinutes}
                       onChange={(event) => {
                         const value = Number(event.target.value) as 1 | 15 | 60;
-                        setBucketMinutes(value);
-                        if (selectedRunId) void loadRun(selectedRunId, token, value);
+                        void controller.changeBucketMinutes(value);
                       }}
                     >
                       <option value={1}>1 dakika</option>
@@ -1391,8 +1130,7 @@ export function App() {
                   <select
                     value={eventPageSize}
                     onChange={(event) => {
-                      setEventPageSize(Number(event.target.value) as PageSize);
-                      setEventPage(1);
+                      controller.setEventPageSize(Number(event.target.value) as PageSize);
                     }}
                   >
                     <option value={10}>10 olay</option>
@@ -1454,7 +1192,7 @@ export function App() {
                         type="button"
                         className="btn-secondary"
                         disabled={pagedEvents.page <= 1}
-                        onClick={() => setEventPage((prev) => Math.max(1, prev - 1))}
+                        onClick={() => controller.setEventPage((prev) => Math.max(1, prev - 1))}
                       >
                         Önceki
                       </button>
@@ -1463,7 +1201,9 @@ export function App() {
                         className="btn-secondary"
                         disabled={pagedEvents.page >= pagedEvents.totalPages}
                         onClick={() =>
-                          setEventPage((prev) => Math.min(pagedEvents.totalPages, prev + 1))
+                          controller.setEventPage((prev) =>
+                            Math.min(pagedEvents.totalPages, prev + 1),
+                          )
                         }
                       >
                         Sonraki

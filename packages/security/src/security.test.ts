@@ -9,7 +9,9 @@ import type {
 import {
   canonicalJson,
   evaluateControlCommand,
+  hasPermission,
   LocalTokenAuth,
+  localTokenAuthFromJson,
   relayAckHmacKeyFromHex,
   ReplayGuard,
   signAmiEnvelope,
@@ -139,6 +141,139 @@ describe("local authorization and relay safety", () => {
       overloadActive,
     };
     expect(evaluateControlCommand(command, status, undefined, now).code).toBe(code);
+  });
+
+  it("enforces RBAC role permission matrix", () => {
+    const viewer = { actorId: "v1", role: "viewer" as const };
+    const operator = { actorId: "o1", role: "operator" as const };
+    const admin = { actorId: "a1", role: "admin" as const };
+
+    expect(hasPermission(viewer, "meter:read")).toBe(true);
+    expect(hasPermission(viewer, "ami:import")).toBe(false);
+    expect(hasPermission(viewer, "simulation:manage")).toBe(false);
+    expect(hasPermission(viewer, "billing:write")).toBe(false);
+    expect(hasPermission(viewer, "relay:control")).toBe(false);
+    expect(hasPermission(viewer, "audit:read")).toBe(false);
+    expect(hasPermission(viewer, "tariff:manage")).toBe(false);
+
+    expect(hasPermission(operator, "meter:read")).toBe(true);
+    expect(hasPermission(operator, "ami:import")).toBe(true);
+    expect(hasPermission(operator, "simulation:manage")).toBe(true);
+    expect(hasPermission(operator, "billing:write")).toBe(true);
+    expect(hasPermission(operator, "relay:control")).toBe(true);
+    expect(hasPermission(operator, "audit:read")).toBe(true);
+    expect(hasPermission(operator, "tariff:manage")).toBe(false);
+
+    expect(hasPermission(admin, "meter:read")).toBe(true);
+    expect(hasPermission(admin, "ami:import")).toBe(true);
+    expect(hasPermission(admin, "simulation:manage")).toBe(true);
+    expect(hasPermission(admin, "billing:write")).toBe(true);
+    expect(hasPermission(admin, "relay:control")).toBe(true);
+    expect(hasPermission(admin, "audit:read")).toBe(true);
+    expect(hasPermission(admin, "tariff:manage")).toBe(true);
+  });
+
+  it("validates local token configuration and never leaks secrets in errors", () => {
+    const viewerTok = "viewer-secret-token-001";
+    const operatorTok = "operator-secret-tok-001";
+    const adminTok = "admin-secret-token-0001";
+
+    // Valid three-role configuration
+    const threeRoles = localTokenAuthFromJson(
+      JSON.stringify([
+        { actorId: "local-viewer", role: "viewer", token: viewerTok },
+        { actorId: "local-operator", role: "operator", token: operatorTok },
+        { actorId: "local-admin", role: "admin", token: adminTok },
+      ]),
+    );
+    expect(threeRoles.authenticate(`Bearer ${viewerTok}`)?.role).toBe("viewer");
+    expect(threeRoles.authenticate(`Bearer ${operatorTok}`)?.role).toBe("operator");
+    expect(threeRoles.authenticate(`Bearer ${adminTok}`)?.role).toBe("admin");
+
+    // Valid single-role configuration
+    const singleRole = localTokenAuthFromJson(
+      JSON.stringify([{ actorId: "local-operator", role: "operator", token: operatorTok }]),
+    );
+    expect(singleRole.authenticate(`Bearer ${operatorTok}`)?.actorId).toBe("local-operator");
+
+    // Multiple distinct tokens for the same role and/or same actorId
+    const secondViewerTok = "viewer-secret-token-002";
+    const multiTokens = localTokenAuthFromJson(
+      JSON.stringify([
+        { actorId: "shared-viewer", role: "viewer", token: viewerTok },
+        { actorId: "shared-viewer", role: "viewer", token: secondViewerTok },
+      ]),
+    );
+    expect(multiTokens.authenticate(`Bearer ${viewerTok}`)?.actorId).toBe("shared-viewer");
+    expect(multiTokens.authenticate(`Bearer ${secondViewerTok}`)?.actorId).toBe("shared-viewer");
+
+    // Empty and whitespace actorId rejected without leaking token
+    for (const badActorId of ["", "   ", "\t\n"]) {
+      let caught: Error | undefined;
+      try {
+        localTokenAuthFromJson(
+          JSON.stringify([{ actorId: badActorId, role: "viewer", token: viewerTok }]),
+        );
+      } catch (err) {
+        caught = err as Error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught?.message).not.toContain(viewerTok);
+
+      expect(
+        () => new LocalTokenAuth([{ actorId: badActorId, role: "viewer", token: viewerTok }]),
+      ).toThrow();
+    }
+
+    // Duplicate token rejected without leaking token
+    let dupError: Error | undefined;
+    try {
+      localTokenAuthFromJson(
+        JSON.stringify([
+          { actorId: "local-viewer", role: "viewer", token: viewerTok },
+          { actorId: "local-admin", role: "admin", token: viewerTok },
+        ]),
+      );
+    } catch (err) {
+      dupError = err as Error;
+    }
+    expect(dupError).toBeInstanceOf(Error);
+    expect(dupError?.message).not.toContain(viewerTok);
+
+    // Invalid role rejected without leaking token
+    let roleError: Error | undefined;
+    try {
+      localTokenAuthFromJson(
+        JSON.stringify([{ actorId: "local-super", role: "superadmin", token: viewerTok }]),
+      );
+    } catch (err) {
+      roleError = err as Error;
+    }
+    expect(roleError).toBeInstanceOf(Error);
+    expect(roleError?.message).not.toContain(viewerTok);
+
+    // Short token rejected without leaking token
+    const shortSecret = "too-short-tok";
+    let shortError: Error | undefined;
+    try {
+      localTokenAuthFromJson(
+        JSON.stringify([{ actorId: "local-viewer", role: "viewer", token: shortSecret }]),
+      );
+    } catch (err) {
+      shortError = err as Error;
+    }
+    expect(shortError).toBeInstanceOf(Error);
+    expect(shortError?.message).not.toContain(shortSecret);
+
+    // Malformed JSON rejected without leaking raw secret snippet
+    let jsonError: Error | undefined;
+    try {
+      localTokenAuthFromJson(`[{"actorId":"a","role":"viewer","token":"${viewerTok}"}] trailing`);
+    } catch (err) {
+      jsonError = err as Error;
+    }
+    expect(jsonError).toBeInstanceOf(Error);
+    expect(jsonError?.message).not.toContain(viewerTok);
   });
 });
 

@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   AmiEnvelope,
@@ -8,7 +12,7 @@ import type {
 } from "@akilli-sayac/contracts";
 import { LocalTokenAuth, signAmiEnvelope } from "@akilli-sayac/security";
 import { buildApp } from "./app.js";
-import { MeterDatabase } from "./database.js";
+import { DEFAULT_DEMO_TARIFF_ID, MeterDatabase } from "./database.js";
 import { resolveImportFile } from "./file-import.js";
 import type { SimulatorAdapter } from "./simulator-adapter.js";
 
@@ -18,10 +22,14 @@ const operatorToken = "operator-test-token-01";
 const adminToken = "admin-test-token-00001";
 const openApps: Array<{ close(): Promise<void> }> = [];
 const openDatabases: MeterDatabase[] = [];
+const tempDirs: string[] = [];
 
 afterEach(async () => {
   await Promise.all(openApps.splice(0).map((app) => app.close()));
   for (const database of openDatabases.splice(0)) database.close();
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function createEnvelope(
@@ -415,5 +423,306 @@ describe("relay control safety", () => {
     expect(conflicting.json()).toMatchObject({ code: "CONFLICTING_COMMAND" });
     release?.();
     expect((await firstPromise).statusCode).toBe(202);
+  });
+});
+
+describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
+  const viewerHeaders = { authorization: `Bearer ${viewerToken}` };
+  const adminHeaders = { authorization: `Bearer ${adminToken}` };
+
+  function createIsolatedRbacApp() {
+    const dir = mkdtempSync(join(tmpdir(), "akilli-rbac-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "rbac.sqlite");
+    const database = new MeterDatabase(dbPath);
+    openDatabases.push(database);
+    const auth = new LocalTokenAuth([
+      { actorId: "viewer-1", role: "viewer", token: viewerToken },
+      { actorId: "operator-1", role: "operator", token: operatorToken },
+      { actorId: "admin-1", role: "admin", token: adminToken },
+    ]);
+    const app = buildApp({
+      database,
+      auth,
+      expectedMeterId: "SIM-0001",
+      hmacKey,
+      allowedOrigins: ["http://127.0.0.1:5173"],
+    });
+    openApps.push(app);
+    const rawDb = new DatabaseSync(dbPath, { readOnly: true });
+    return { app, database, rawDb };
+  }
+
+  it("enforces viewer read-only contract and operator/admin write permissions", async () => {
+    const { app, database, rawDb } = createIsolatedRbacApp();
+    try {
+      // Seed two runs as operator
+      const firstRunRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/synthetic-runs",
+        headers: operatorHeaders,
+        payload: { scenario: "normal_day", day: "2026-12-01" },
+      });
+      expect(firstRunRes.statusCode).toBe(201);
+      const run1 = firstRunRes.json<{ runId: string }>().runId;
+
+      const secondRunRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/synthetic-runs",
+        headers: operatorHeaders,
+        payload: { scenario: "overload_protection", day: "2026-12-02" },
+      });
+      expect(secondRunRes.statusCode).toBe(201);
+      const run2 = secondRunRes.json<{ runId: string }>().runId;
+
+      // Active run is currently run2
+      const activeBefore = rawDb
+        .prepare("SELECT run_id FROM active_simulation_runs WHERE meter_id = ?")
+        .get("SIM-0001") as { run_id: string };
+      expect(activeBefore.run_id).toBe(run2);
+
+      // Unauthenticated requests return 401 and mutate nothing
+      expect(
+        (await app.inject({ method: "POST", url: `/api/v1/simulation-runs/${run1}/select` }))
+          .statusCode,
+      ).toBe(401);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: `/api/v1/simulation-runs/${run1}/bills`,
+            payload: { tariffId: DEFAULT_DEMO_TARIFF_ID },
+          })
+        ).statusCode,
+      ).toBe(401);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/synthetic-runs",
+            payload: { scenario: "normal_day" },
+          })
+        ).statusCode,
+      ).toBe(401);
+
+      // Tariff management: viewer=403, operator=403, admin=201
+      const customTariffId = randomUUID();
+      const customTariff = {
+        id: customTariffId,
+        name: "Test Yönetici Tarifesi",
+        currency: "TRY",
+        validFrom: "2026-01-01T00:00:00+03:00",
+        demonstration: true,
+        pricesMicroliraPerKWh: {
+          t1: 3_000_000,
+          t2: 4_000_000,
+          t3: 2_000_000,
+          distribution: 1_000_000,
+        },
+        taxes: [{ code: "DEMO_VERGI", rateBasisPoints: 2_000 }],
+      };
+
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/tariffs",
+            headers: viewerHeaders,
+            payload: customTariff,
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/tariffs",
+            headers: operatorHeaders,
+            payload: customTariff,
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/tariffs",
+            headers: adminHeaders,
+            payload: customTariff,
+          })
+        ).statusCode,
+      ).toBe(201);
+
+      // SEC-001: Viewer cannot select active simulation run; active run & audit remain untouched
+      const auditCountBefore = (
+        rawDb
+          .prepare(
+            "SELECT COUNT(*) AS count FROM audit_events WHERE action = 'simulink.run.selected'",
+          )
+          .get() as { count: number }
+      ).count;
+      const viewerSelect = await app.inject({
+        method: "POST",
+        url: `/api/v1/simulation-runs/${run1}/select`,
+        headers: viewerHeaders,
+      });
+      expect(viewerSelect.statusCode).toBe(403);
+      expect(
+        (
+          rawDb
+            .prepare("SELECT run_id FROM active_simulation_runs WHERE meter_id = ?")
+            .get("SIM-0001") as { run_id: string }
+        ).run_id,
+      ).toBe(run2);
+      expect(
+        (
+          rawDb
+            .prepare(
+              "SELECT COUNT(*) AS count FROM audit_events WHERE action = 'simulink.run.selected'",
+            )
+            .get() as { count: number }
+        ).count,
+      ).toBe(auditCountBefore);
+
+      // Operator and Admin CAN select active simulation run
+      const operatorSelect = await app.inject({
+        method: "POST",
+        url: `/api/v1/simulation-runs/${run1}/select`,
+        headers: operatorHeaders,
+      });
+      expect(operatorSelect.statusCode).toBe(200);
+      expect(
+        (
+          rawDb
+            .prepare("SELECT run_id FROM active_simulation_runs WHERE meter_id = ?")
+            .get("SIM-0001") as { run_id: string }
+        ).run_id,
+      ).toBe(run1);
+
+      const adminSelect = await app.inject({
+        method: "POST",
+        url: `/api/v1/simulation-runs/${run2}/select`,
+        headers: adminHeaders,
+      });
+      expect(adminSelect.statusCode).toBe(200);
+      expect(
+        (
+          rawDb
+            .prepare("SELECT run_id FROM active_simulation_runs WHERE meter_id = ?")
+            .get("SIM-0001") as { run_id: string }
+        ).run_id,
+      ).toBe(run2);
+
+      // SEC-002: Viewer cannot persist bills; billing_snapshots remains unchanged
+      const snapshotsBeforeViewer = (
+        rawDb.prepare("SELECT COUNT(*) AS count FROM billing_snapshots").get() as { count: number }
+      ).count;
+      const viewerBill = await app.inject({
+        method: "POST",
+        url: `/api/v1/simulation-runs/${run1}/bills`,
+        headers: viewerHeaders,
+        payload: { tariffId: customTariffId },
+      });
+      expect(viewerBill.statusCode).toBe(403);
+      expect(
+        (
+          rawDb.prepare("SELECT COUNT(*) AS count FROM billing_snapshots").get() as {
+            count: number;
+          }
+        ).count,
+      ).toBe(snapshotsBeforeViewer);
+
+      // Viewer CAN read dashboard, existing billing snapshot, runs, measurements, tariffs
+      const viewerDash = await app.inject({
+        method: "GET",
+        url: `/api/v1/dashboard?runId=${run1}`,
+        headers: viewerHeaders,
+      });
+      expect(viewerDash.statusCode).toBe(200);
+      expect(
+        viewerDash.json<{ billing?: { bill?: { totalMicrolira?: number } } }>().billing?.bill
+          ?.totalMicrolira,
+      ).toBeTypeOf("number");
+      expect(
+        (
+          rawDb.prepare("SELECT COUNT(*) AS count FROM billing_snapshots").get() as {
+            count: number;
+          }
+        ).count,
+      ).toBe(snapshotsBeforeViewer);
+      expect(
+        (await app.inject({ method: "GET", url: "/api/v1/tariffs", headers: viewerHeaders }))
+          .statusCode,
+      ).toBe(200);
+
+      // Operator and Admin CAN create persistent billing snapshots
+      const operatorBill = await app.inject({
+        method: "POST",
+        url: `/api/v1/simulation-runs/${run1}/bills`,
+        headers: operatorHeaders,
+        payload: { tariffId: customTariffId },
+      });
+      expect(operatorBill.statusCode).toBe(200);
+      expect(
+        operatorBill.json<{ bill: { totalMicrolira: number } }>().bill.totalMicrolira,
+      ).toBeGreaterThan(0);
+
+      const adminBill = await app.inject({
+        method: "POST",
+        url: `/api/v1/simulation-runs/${run2}/bills`,
+        headers: adminHeaders,
+        payload: { tariffId: customTariffId },
+      });
+      expect(adminBill.statusCode).toBe(200);
+      expect(
+        (
+          rawDb
+            .prepare("SELECT COUNT(*) AS count FROM billing_snapshots WHERE tariff_id = ?")
+            .get(customTariffId) as { count: number }
+        ).count,
+      ).toBe(2);
+
+      // Viewer cannot run synthetic tests, control relay, or read audit
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/synthetic-runs",
+            headers: viewerHeaders,
+            payload: { scenario: "normal_day", day: "2026-12-03" },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/control-commands",
+            headers: viewerHeaders,
+            payload: command("deenergized", { meterId: "SIM-0001", actorId: "viewer-1" }),
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (await app.inject({ method: "GET", url: "/api/v1/audit-events", headers: viewerHeaders }))
+          .statusCode,
+      ).toBe(403);
+
+      // Admin can run synthetic tests and read audit events
+      const adminSynth = await app.inject({
+        method: "POST",
+        url: "/api/v1/synthetic-runs",
+        headers: adminHeaders,
+        payload: { scenario: "normal_day", day: "2026-12-04" },
+      });
+      expect(adminSynth.statusCode).toBe(201);
+      expect(
+        (await app.inject({ method: "GET", url: "/api/v1/audit-events", headers: adminHeaders }))
+          .statusCode,
+      ).toBe(200);
+      expect(database.listAudit(50).length).toBeGreaterThan(0);
+    } finally {
+      rawDb.close();
+    }
   });
 });

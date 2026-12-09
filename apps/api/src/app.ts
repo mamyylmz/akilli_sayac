@@ -236,7 +236,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 
   app.post(
     "/api/v1/simulation-runs/:runId/select",
-    { preHandler: requirePermission("meter:read") },
+    { preHandler: requirePermission("simulation:manage") },
     (request, reply) => {
       const params = z.object({ runId: z.string().min(1).max(96) }).parse(request.params);
       if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
@@ -466,7 +466,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 
   app.post(
     "/api/v1/simulation-runs/:runId/bills",
-    { preHandler: requirePermission("meter:read") },
+    { preHandler: requirePermission("billing:write") },
     (request, reply) => {
       const params = z.object({ runId: z.string().min(1).max(96) }).parse(request.params);
       const body = z.object({ tariffId: z.string().uuid() }).strict().parse(request.body);

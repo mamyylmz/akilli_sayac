@@ -38,11 +38,18 @@ const c = require("node:crypto");
 console.log("AKILLI_SAYAC_AMI_HMAC_KEY_HEX=" + c.randomBytes(32).toString("hex"));
 console.log("AKILLI_SAYAC_RELAY_ACK_HMAC_KEY_HEX=" + c.randomBytes(32).toString("hex"));
 console.log("AKILLI_SAYAC_LOCAL_TOKENS_JSON=" + JSON.stringify([
+  { actorId: "local-viewer", role: "viewer", token: c.randomBytes(32).toString("hex") },
   { actorId: "local-operator", role: "operator", token: c.randomBytes(32).toString("hex") },
-  { actorId: "local-viewer", role: "viewer", token: c.randomBytes(32).toString("hex") }
+  { actorId: "local-admin", role: "admin", token: c.randomBytes(32).toString("hex") }
 ]));
 '
 ```
+
+Roller ve kapsamları:
+
+- `viewer`: yalnızca salt okunur izleme (ölçüm, grafik, batarya, olay, mevcut fatura ve tarife okuma).
+- `operator`: `viewer` yetkilerine ek olarak yeni sentetik test/AMI import, aktif simülasyon seçimi, kalıcı fatura oluşturma, röle kontrolü ve audit okuma.
+- `admin`: `operator` yetkilerine ek olarak tarife oluşturma (`tariff:manage`).
 
 Üretilen değerleri `.env` içine yerleştirin. API sunucusu (`apps/api/dist/server.js`) başlangıçta proje kökündeki `.env` dosyasını otomatik yükler ve `./data/akilli-sayac.sqlite`, `./imports` ile `simulink/role_komutlari` yollarını çalışma dizininden bağımsız olarak proje köküne göre çözer.
 

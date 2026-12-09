@@ -56,12 +56,12 @@ Başlıca uygulama dosyaları:
 | ------------------------------------------------- | -------------------------------------------------- | ----------------------- |
 | `POST /api/v1/ami/import-file`                    | Meta adı üzerinden sözleşme 1.0 üçlü paket importu | `ami:import`            |
 | `GET /api/v1/simulation-runs`                     | Sayaç çalıştırmalarını ve aktif seçimi listeler    | `meter:read`            |
-| `POST /api/v1/simulation-runs/:runId/select`      | Aktif çalıştırmayı seçer ve audit yazar            | `meter:read`            |
+| `POST /api/v1/simulation-runs/:runId/select`      | Aktif çalıştırmayı seçer ve audit yazar            | `simulation:manage`     |
 | `GET /api/v1/simulation-runs/:runId/measurements` | 1, 15 veya 60 dakikalık seri döndürür              | `meter:read`            |
 | `GET /api/v1/dashboard?runId=...`                 | Seçilen çalıştırmanın özetini döndürür             | `meter:read`            |
 | `GET /api/v1/tariffs`                             | Geçerlilik tarihli tarifeleri listeler             | `meter:read`            |
 | `POST /api/v1/tariffs`                            | Değişmez kimlikli tarife oluşturur                 | `tariff:manage` (admin) |
-| `POST /api/v1/simulation-runs/:runId/bills`       | Çalıştırma/tarife snapshot faturası                | `meter:read`            |
+| `POST /api/v1/simulation-runs/:runId/bills`       | Çalıştırma/tarife snapshot faturası                | `billing:write`         |
 | `GET /api/v1/control-commands/:commandId`         | Röle komut protokol durumunu döndürür              | `meter:read`            |
 
 HMAC doğrulamalı `POST /api/v1/ami/import`, audit ve röle güvenlik endpoint'leri korunmuştur.

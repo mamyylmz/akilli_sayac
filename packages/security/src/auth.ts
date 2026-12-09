@@ -3,7 +3,13 @@ import { createHash, timingSafeEqual } from "node:crypto";
 export const roles = ["viewer", "operator", "admin"] as const;
 export type Role = (typeof roles)[number];
 export type Permission =
-  "meter:read" | "ami:import" | "relay:control" | "audit:read" | "tariff:manage";
+  | "meter:read"
+  | "ami:import"
+  | "simulation:manage"
+  | "billing:write"
+  | "relay:control"
+  | "audit:read"
+  | "tariff:manage";
 
 export interface Actor {
   actorId: string;
@@ -16,8 +22,23 @@ export interface TokenRecord extends Actor {
 
 const rolePermissions: Record<Role, ReadonlySet<Permission>> = {
   viewer: new Set(["meter:read"]),
-  operator: new Set(["meter:read", "ami:import", "relay:control", "audit:read"]),
-  admin: new Set(["meter:read", "ami:import", "relay:control", "audit:read", "tariff:manage"]),
+  operator: new Set([
+    "meter:read",
+    "ami:import",
+    "simulation:manage",
+    "billing:write",
+    "relay:control",
+    "audit:read",
+  ]),
+  admin: new Set([
+    "meter:read",
+    "ami:import",
+    "simulation:manage",
+    "billing:write",
+    "relay:control",
+    "audit:read",
+    "tariff:manage",
+  ]),
 };
 
 export function hasPermission(actor: Actor, permission: Permission): boolean {
@@ -32,13 +53,28 @@ export class LocalTokenAuth {
   readonly #records: Array<{ digest: Buffer; actor: Actor }>;
 
   constructor(records: TokenRecord[]) {
-    if (records.some((record) => record.token.length < 16)) {
-      throw new Error("Local bearer tokens must contain at least 16 characters");
-    }
-    this.#records = records.map(({ token, actorId, role }) => ({
-      digest: tokenDigest(token),
-      actor: { actorId, role },
-    }));
+    const seenDigests = new Set<string>();
+    this.#records = records.map((record) => {
+      if (typeof record.actorId !== "string" || record.actorId.trim().length === 0) {
+        throw new Error("Local token actorId must be a non-empty string");
+      }
+      if (!roles.includes(record.role)) {
+        throw new Error("Invalid local token role");
+      }
+      if (typeof record.token !== "string" || record.token.length < 16) {
+        throw new Error("Local bearer tokens must contain at least 16 characters");
+      }
+      const digest = tokenDigest(record.token);
+      const digestHex = digest.toString("hex");
+      if (seenDigests.has(digestHex)) {
+        throw new Error("Duplicate local bearer token is not allowed");
+      }
+      seenDigests.add(digestHex);
+      return {
+        digest,
+        actor: { actorId: record.actorId, role: record.role },
+      };
+    });
   }
 
   authenticate(authorization: string | undefined): Actor | undefined {
@@ -53,7 +89,12 @@ export class LocalTokenAuth {
 
 export function localTokenAuthFromJson(value: string | undefined): LocalTokenAuth {
   if (!value) return new LocalTokenAuth([]);
-  const parsed: unknown = JSON.parse(value);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error("AKILLI_SAYAC_LOCAL_TOKENS_JSON must be valid JSON");
+  }
   if (!Array.isArray(parsed)) throw new Error("AKILLI_SAYAC_LOCAL_TOKENS_JSON must be an array");
   const records = parsed.map((item) => {
     if (

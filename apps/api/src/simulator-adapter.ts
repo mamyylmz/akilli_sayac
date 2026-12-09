@@ -61,6 +61,7 @@ export class FileRelaySimulatorAdapter implements SimulatorAdapter {
   readonly responsesDir: string;
   readonly autoProcess: boolean;
   readonly ackHmacKey: Buffer | undefined;
+  #syncInFlight = false;
 
   constructor(options: FileRelayAdapterOptions = {}) {
     this.exchangeDir = options.exchangeDirectory
@@ -258,16 +259,23 @@ export class FileRelaySimulatorAdapter implements SimulatorAdapter {
   }
 
   syncResponses(database: MeterDatabase): number {
+    if (this.#syncInFlight) return 0;
+    if (!this.ackHmacKey || this.ackHmacKey.byteLength < 32) return 0;
     if (!existsSync(this.responsesDir)) return 0;
-    const entries = readdirSync(this.responsesDir);
-    let count = 0;
-    for (const entry of entries) {
-      if (entry.startsWith(".") || entry.startsWith("tmp") || !entry.endsWith(".json")) continue;
-      const cid = entry.slice(0, -5);
-      if (this.syncCommand(cid, database)) {
-        count += 1;
+    this.#syncInFlight = true;
+    try {
+      const entries = readdirSync(this.responsesDir);
+      let count = 0;
+      for (const entry of entries) {
+        if (entry.startsWith(".") || entry.startsWith("tmp") || !entry.endsWith(".json")) continue;
+        const cid = entry.slice(0, -5);
+        if (this.syncCommand(cid, database)) {
+          count += 1;
+        }
       }
+      return count;
+    } finally {
+      this.#syncInFlight = false;
     }
-    return count;
   }
 }

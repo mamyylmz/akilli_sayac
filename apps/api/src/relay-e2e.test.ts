@@ -12,9 +12,19 @@ import { loadSimulinkImportPackage } from "./simulink-import.js";
 import { processSimulinkRelayCommands } from "./simulink-relay.js";
 import { FileRelaySimulatorAdapter } from "./simulator-adapter.js";
 
+const viewerToken = "viewer-token-test-12345";
 const operatorToken = "operator-token-test-1234";
+const adminToken = "admin-token-test-123456";
+const viewerHeaders = {
+  authorization: `Bearer ${viewerToken}`,
+  "content-type": "application/json",
+};
 const operatorHeaders = {
   authorization: `Bearer ${operatorToken}`,
+  "content-type": "application/json",
+};
+const adminHeaders = {
+  authorization: `Bearer ${adminToken}`,
   "content-type": "application/json",
 };
 
@@ -37,7 +47,11 @@ afterEach(async () => {
 });
 
 function createTestEnvironment(
-  options: { ackHmacKey?: Buffer | undefined; autoProcess?: boolean | undefined } = {},
+  options: {
+    ackHmacKey?: Buffer | undefined;
+    autoProcess?: boolean | undefined;
+    relaySyncIntervalMs?: number | undefined;
+  } = {},
 ) {
   const exchangeDir = mkdtempSync(join(tmpdir(), "relay-e2e-"));
   tempDirs.push(exchangeDir);
@@ -46,7 +60,9 @@ function createTestEnvironment(
   openDatabases.push(database);
 
   const auth = new LocalTokenAuth([
+    { actorId: "viewer-1", role: "viewer", token: viewerToken },
     { actorId: "operator-1", role: "operator", token: operatorToken },
+    { actorId: "admin-1", role: "admin", token: adminToken },
   ]);
 
   const ackHmacKey = options.ackHmacKey ?? defaultTestAckKey;
@@ -62,6 +78,9 @@ function createTestEnvironment(
     auth,
     simulatorAdapter: adapter,
     expectedMeterId: "SIM-0001",
+    ...(options.relaySyncIntervalMs !== undefined
+      ? { relaySyncIntervalMs: options.relaySyncIntervalMs }
+      : {}),
   });
   openApps.push(app);
 
@@ -136,7 +155,7 @@ function writeAuthoritativeResponse(
 
 describe("Section 9: Complete Relay End-to-End Flow", () => {
   it("A. executes authorized deenergize command: pending -> consumer -> applied -> relay changed", async () => {
-    const { app, database, exchangeDir, ackHmacKey } = createTestEnvironment();
+    const { app, database, adapter, exchangeDir, ackHmacKey } = createTestEnvironment();
 
     // Initial state: meter is energized and grid available
     database.setMeterState("SIM-0001", {
@@ -187,7 +206,8 @@ describe("Section 9: Complete Relay End-to-End Flow", () => {
     });
     expect(typeof responseData.signatureBase64).toBe("string");
 
-    // 5. Query command status through API (triggers sync)
+    // 5. Independent sync processes signed ACK and GET queries resulting status
+    expect(adapter.syncResponses(database)).toBe(1);
     const getResponse = await app.inject({
       method: "GET",
       url: `/api/v1/control-commands/${cmd.commandId}`,
@@ -212,7 +232,7 @@ describe("Section 9: Complete Relay End-to-End Flow", () => {
   });
 
   it("B. executes authorized safe reconnect command when conditions are clear", async () => {
-    const { app, database, exchangeDir, ackHmacKey } = createTestEnvironment();
+    const { app, database, adapter, exchangeDir, ackHmacKey } = createTestEnvironment();
 
     // Start with deenergized meter, grid available, and clear model status
     database.setMeterState("SIM-0001", {
@@ -260,7 +280,8 @@ describe("Section 9: Complete Relay End-to-End Flow", () => {
       ackHmacKey,
     });
 
-    // 3. Status queried through API
+    // 3. Independent sync processes ACK and API reflects read-only status
+    expect(adapter.syncResponses(database)).toBe(1);
     const getResponse = await app.inject({
       method: "GET",
       url: `/api/v1/control-commands/${reconnectCmd.commandId}`,
@@ -280,7 +301,7 @@ describe("Section 9: Complete Relay End-to-End Flow", () => {
   });
 
   it("C. reconnect rejected because safety conditions fail; relay remains in safe state", async () => {
-    const { app, database, exchangeDir, ackHmacKey } = createTestEnvironment();
+    const { app, database, adapter, exchangeDir, ackHmacKey } = createTestEnvironment();
 
     // Meter is deenergized, software policy sees normal grid, but model has high estimated load
     database.setMeterState("SIM-0001", {
@@ -328,7 +349,8 @@ describe("Section 9: Complete Relay End-to-End Flow", () => {
       ackHmacKey,
     });
 
-    // 3. API reflects rejected outcome
+    // 3. Independent sync processes rejection and API reflects read-only outcome
+    expect(adapter.syncResponses(database)).toBe(1);
     const getResponse = await app.inject({
       method: "GET",
       url: `/api/v1/control-commands/${reconnectCmd.commandId}`,
@@ -455,7 +477,7 @@ describe("Section 9: Complete Relay End-to-End Flow", () => {
   });
 
   it("G. conflicting in-flight command is rejected while first is pending", async () => {
-    const { app, database, exchangeDir, ackHmacKey } = createTestEnvironment();
+    const { app, database, adapter, exchangeDir, ackHmacKey } = createTestEnvironment();
     database.setMeterState("SIM-0001", {
       relayState: "energized",
       gridState: "available",
@@ -497,7 +519,8 @@ describe("Section 9: Complete Relay End-to-End Flow", () => {
       ackHmacKey,
     });
 
-    // Sync status through API
+    // Independent sync processes ACK and status query reflects applied state
+    expect(adapter.syncResponses(database)).toBe(1);
     const syncRes = await app.inject({
       method: "GET",
       url: `/api/v1/control-commands/${cmd1.commandId}`,
@@ -1422,5 +1445,233 @@ describe("CQA-001 Required Regression Suite: R1-R11 Authoritative Acknowledgemen
     expect(database.commandStatus(cmd.commandId)?.protocol_status).toBe("rejected");
     expect(database.commandStatus(cmd.commandId)?.relay_state).toBe("deenergized");
     expect(database.getMeterStatus("SIM-0001")?.relayState).toBe("deenergized");
+  });
+});
+
+describe("Viewer read-only isolation and decoupled relay synchronization", () => {
+  it("1-3. Viewer GET /dashboard and GET /control-commands/:id never trigger relay state or audit mutations, while independent sync applies valid signed ACKs", async () => {
+    const { app, database, adapter, exchangeDir, ackHmacKey } = createTestEnvironment();
+    database.setMeterState("SIM-0001", {
+      relayState: "energized",
+      gridState: "available",
+      overloadActive: false,
+    });
+
+    const cmd = makeCommand("deenergized");
+    const postRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/control-commands",
+      headers: operatorHeaders,
+      payload: cmd,
+    });
+    expect(postRes.statusCode).toBe(202);
+    const auditCountBefore = database.listAudit(100).length;
+
+    // Pending valid HMAC-signed acknowledgement exists on disk
+    writeAuthoritativeResponse(exchangeDir, cmd, {
+      resultingRelayState: "deenergized",
+      ackHmacKey,
+    });
+
+    // 1. Viewer GET /api/v1/dashboard stays strictly read-only
+    const viewerDash = await app.inject({
+      method: "GET",
+      url: "/api/v1/dashboard",
+      headers: viewerHeaders,
+    });
+    expect(viewerDash.statusCode).toBe(200);
+    expect(viewerDash.json<{ meter: { relay_state: string } }>().meter.relay_state).toBe(
+      "energized",
+    );
+    expect(database.getMeterStatus("SIM-0001")?.relayState).toBe("energized");
+    expect(database.commandStatus(cmd.commandId)?.protocol_status).toBe("pending");
+    expect(database.listAudit(100).length).toBe(auditCountBefore);
+
+    // 2. Viewer GET /api/v1/control-commands/:commandId stays strictly read-only
+    const viewerCmd = await app.inject({
+      method: "GET",
+      url: `/api/v1/control-commands/${cmd.commandId}`,
+      headers: viewerHeaders,
+    });
+    expect(viewerCmd.statusCode).toBe(200);
+    expect(viewerCmd.json<{ protocol_status: string }>().protocol_status).toBe("pending");
+    expect(database.getMeterStatus("SIM-0001")?.relayState).toBe("energized");
+    expect(database.listAudit(100).length).toBe(auditCountBefore);
+
+    // 3. Independent synchronization applies the valid signed ACK accurately
+    expect(adapter.syncResponses(database)).toBe(1);
+    expect(database.getMeterStatus("SIM-0001")?.relayState).toBe("deenergized");
+    expect(database.commandStatus(cmd.commandId)).toMatchObject({
+      protocol_status: "applied",
+      code: "APPLIED",
+      relay_state: "deenergized",
+    });
+    const auditsAfter = database.listAudit(100);
+    expect(auditsAfter.length).toBe(auditCountBefore + 1);
+    expect(auditsAfter[0]?.action).toBe("relay.command.simulink_applied");
+
+    // Viewer reads updated state with zero additional audit entries
+    const viewerDashAfter = await app.inject({
+      method: "GET",
+      url: "/api/v1/dashboard",
+      headers: viewerHeaders,
+    });
+    expect(viewerDashAfter.statusCode).toBe(200);
+    expect(viewerDashAfter.json<{ meter: { relay_state: string } }>().meter.relay_state).toBe(
+      "deenergized",
+    );
+    expect(database.listAudit(100).length).toBe(auditCountBefore + 1);
+  });
+
+  it("4. Rejects forged, replayed, and expired ACKs without modifying relay or duplicating audit entries", async () => {
+    const { app, database, adapter, exchangeDir, ackHmacKey } = createTestEnvironment();
+    database.setMeterState("SIM-0001", {
+      relayState: "energized",
+      gridState: "available",
+      overloadActive: false,
+    });
+
+    // Forged signature ACK is rejected
+    const forgedCmd = makeCommand("deenergized");
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/control-commands",
+          headers: operatorHeaders,
+          payload: forgedCmd,
+        })
+      ).statusCode,
+    ).toBe(202);
+    writeAuthoritativeResponse(exchangeDir, forgedCmd, {
+      resultingRelayState: "deenergized",
+      ackHmacKey,
+      tamperSignature: true,
+    });
+    expect(adapter.syncResponses(database)).toBe(0);
+    expect(database.commandStatus(forgedCmd.commandId)?.protocol_status).toBe("pending");
+    expect(database.getMeterStatus("SIM-0001")?.relayState).toBe("energized");
+
+    // Expired ACK is rejected when synced at or after expiresAt
+    const expiredSyncTime = new Date(Date.parse(forgedCmd.expiresAt) + 1_000);
+    writeAuthoritativeResponse(exchangeDir, forgedCmd, {
+      resultingRelayState: "deenergized",
+      ackHmacKey,
+    });
+    expect(adapter.syncCommand(forgedCmd.commandId, database, expiredSyncTime)).toBe(false);
+    expect(database.commandStatus(forgedCmd.commandId)?.protocol_status).toBe("pending");
+
+    // Valid timely sync succeeds once and replay returns 0 without extra audit
+    expect(adapter.syncResponses(database)).toBe(1);
+    expect(adapter.syncResponses(database)).toBe(0);
+    expect(
+      database.listAudit(100).filter((entry) => entry.action === "relay.command.simulink_applied")
+        .length,
+    ).toBe(1);
+    expect(database.getMeterStatus("SIM-0001")?.relayState).toBe("deenergized");
+  });
+
+  it("5. Preserves Operator/Admin relay control and Viewer read-only access, syncing pending ACKs during authorized command submission", async () => {
+    const { app, database, exchangeDir, ackHmacKey } = createTestEnvironment();
+    database.setMeterState("SIM-0001", {
+      relayState: "energized",
+      gridState: "available",
+      overloadActive: false,
+    });
+
+    // Viewer blocked from control commands, allowed on GET endpoints
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/control-commands",
+          headers: viewerHeaders,
+          payload: makeCommand("deenergized", { actorId: "viewer-1" }),
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (await app.inject({ method: "GET", url: "/api/v1/dashboard", headers: viewerHeaders }))
+        .statusCode,
+    ).toBe(200);
+
+    // Operator queues deenergize and model writes signed ACK
+    const cmd1 = makeCommand("deenergized");
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/control-commands",
+          headers: operatorHeaders,
+          payload: cmd1,
+        })
+      ).statusCode,
+    ).toBe(202);
+    writeAuthoritativeResponse(exchangeDir, cmd1, {
+      resultingRelayState: "deenergized",
+      ackHmacKey,
+    });
+
+    // Admin queues follow-up energize without any prior GET request; authorized POST syncs cmd1 first
+    const cmd2 = makeCommand("energized", { actorId: "admin-1" });
+    const adminPost = await app.inject({
+      method: "POST",
+      url: "/api/v1/control-commands",
+      headers: adminHeaders,
+      payload: cmd2,
+    });
+    expect(adminPost.statusCode).toBe(202);
+    expect(database.commandStatus(cmd1.commandId)?.protocol_status).toBe("applied");
+    expect(database.commandStatus(cmd2.commandId)?.protocol_status).toBe("pending");
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: `/api/v1/control-commands/${cmd1.commandId}`,
+          headers: viewerHeaders,
+        })
+      ).statusCode,
+    ).toBe(200);
+  });
+
+  it("6. Independent background synchronization processes valid signed ACKs with zero GET requests", async () => {
+    const { app, database, exchangeDir, ackHmacKey } = createTestEnvironment({
+      relaySyncIntervalMs: 25,
+    });
+    database.setMeterState("SIM-0001", {
+      relayState: "energized",
+      gridState: "available",
+      overloadActive: false,
+    });
+
+    const cmd = makeCommand("deenergized");
+    const postRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/control-commands",
+      headers: operatorHeaders,
+      payload: cmd,
+    });
+    expect(postRes.statusCode).toBe(202);
+
+    writeAuthoritativeResponse(exchangeDir, cmd, {
+      resultingRelayState: "deenergized",
+      ackHmacKey,
+    });
+
+    // Poll DB directly in-process without issuing any HTTP GET request
+    const deadline = Date.now() + 1_500;
+    while (
+      database.commandStatus(cmd.commandId)?.protocol_status !== "applied" &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+    }
+
+    expect(database.commandStatus(cmd.commandId)?.protocol_status).toBe("applied");
+    expect(database.getMeterStatus("SIM-0001")?.relayState).toBe("deenergized");
+    expect(
+      database.listAudit(100).filter((entry) => entry.action === "relay.command.simulink_applied")
+        .length,
+    ).toBe(1);
   });
 });

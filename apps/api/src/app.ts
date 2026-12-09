@@ -39,6 +39,7 @@ export interface BuildAppOptions {
   rateLimitMax?: number;
   importDirectory?: string;
   logger?: boolean;
+  relaySyncIntervalMs?: number | undefined;
 }
 
 function resultFor(
@@ -68,6 +69,35 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     );
   const importDirectory = options.importDirectory ?? join(process.cwd(), "fixtures", "imports");
   options.database.ensureMeter(options.expectedMeterId);
+
+  let relaySyncInFlight = false;
+  const syncPendingRelayResponses = (): number => {
+    if (relaySyncInFlight || !adapter.syncResponses) return 0;
+    relaySyncInFlight = true;
+    try {
+      return adapter.syncResponses(options.database);
+    } finally {
+      relaySyncInFlight = false;
+    }
+  };
+
+  if (options.relaySyncIntervalMs !== undefined && options.relaySyncIntervalMs > 0) {
+    const relaySyncTimer = setInterval(() => {
+      try {
+        syncPendingRelayResponses();
+      } catch (error) {
+        app.log.error(
+          { error: error instanceof Error ? error.name : "UnknownError" },
+          "Background relay response synchronization failed",
+        );
+      }
+    }, options.relaySyncIntervalMs);
+    relaySyncTimer.unref();
+    app.addHook("onClose", (_instance, done) => {
+      clearInterval(relaySyncTimer);
+      done();
+    });
+  }
 
   installHttpSecurity(app, {
     allowedOrigins: options.allowedOrigins ?? ["http://127.0.0.1:5173"],
@@ -214,7 +244,6 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   );
 
   app.get("/api/v1/dashboard", { preHandler: requirePermission("meter:read") }, (request) => {
-    adapter.syncResponses?.(options.database);
     const query = z
       .object({
         runId: z
@@ -495,6 +524,8 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         return reply.code(400).send({ error: "METER_MISMATCH", message: "Unexpected meter" });
       }
 
+      syncPendingRelayResponses();
+
       const existing = options.database.findCommandResult(command.commandId);
       if (existing) {
         return reply.code(200).send({
@@ -543,7 +574,6 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     { preHandler: requirePermission("meter:read") },
     (request, reply) => {
       const params = z.object({ commandId: z.string().uuid() }).parse(request.params);
-      adapter.syncCommand?.(params.commandId, options.database);
       const status = options.database.commandStatus(params.commandId);
       return status
         ? reply.code(200).send(status)

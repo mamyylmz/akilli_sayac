@@ -31,6 +31,7 @@ const app = buildApp({
   importDirectory: config.importDirectory,
   ...(hmacKey ? { hmacKey } : {}),
   ...(relayAckHmacKey ? { relayAckHmacKey } : {}),
+  relaySyncIntervalMs: 1_000,
   logger: true,
 });
 

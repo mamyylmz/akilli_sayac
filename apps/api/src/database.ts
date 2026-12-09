@@ -1224,39 +1224,58 @@ export class MeterDatabase {
     relayState: "energized" | "deenergized" | "unknown";
     message: string;
   }): boolean {
-    const existing = this.#database
-      .prepare(
-        "SELECT command_id, meter_id, actor_id, requested_state, protocol_status FROM control_commands WHERE command_id = ?",
-      )
-      .get(result.commandId) as
-      | {
-          command_id: string;
-          meter_id: string;
-          actor_id: string;
-          requested_state: string;
-          protocol_status: string;
-        }
-      | undefined;
-    if (!existing) return false;
-
-    if (existing.protocol_status === "applied" || existing.protocol_status === "rejected") {
-      return false;
-    }
-
-    const commandResult: CommandResult = {
-      schemaVersion: "1.0.0",
-      id: result.commandId,
-      commandId: result.commandId,
-      meterId: existing.meter_id,
-      completedAt: result.completedAt,
-      outcome: result.status,
-      code: result.code,
-      relayState: result.relayState,
-      message: result.message,
-    };
-
     this.#database.exec("BEGIN IMMEDIATE");
     try {
+      const existing = this.#database
+        .prepare(
+          "SELECT command_id, meter_id, actor_id, requested_state, status, protocol_status FROM control_commands WHERE command_id = ?",
+        )
+        .get(result.commandId) as
+        | {
+            command_id: string;
+            meter_id: string;
+            actor_id: string;
+            requested_state: string;
+            status: string;
+            protocol_status: string;
+          }
+        | undefined;
+      if (
+        !existing ||
+        existing.status !== "pending" ||
+        existing.protocol_status === "applied" ||
+        existing.protocol_status === "rejected"
+      ) {
+        this.#database.exec("ROLLBACK");
+        return false;
+      }
+
+      const commandResult: CommandResult = {
+        schemaVersion: "1.0.0",
+        id: result.commandId,
+        commandId: result.commandId,
+        meterId: existing.meter_id,
+        completedAt: result.completedAt,
+        outcome: result.status,
+        code: result.code,
+        relayState: result.relayState,
+        message: result.message,
+      };
+
+      const updated = this.#database
+        .prepare(
+          `UPDATE control_commands
+           SET status = 'completed', protocol_status = ?
+           WHERE command_id = ?
+             AND status = 'pending'
+             AND protocol_status NOT IN ('applied', 'rejected')`,
+        )
+        .run(result.status, result.commandId);
+      if (updated.changes !== 1) {
+        this.#database.exec("ROLLBACK");
+        return false;
+      }
+
       this.#database
         .prepare(
           `INSERT INTO command_results (
@@ -1281,11 +1300,6 @@ export class MeterDatabase {
           commandResult.message,
           JSON.stringify(commandResult),
         );
-      this.#database
-        .prepare(
-          "UPDATE control_commands SET status = 'completed', protocol_status = ? WHERE command_id = ?",
-        )
-        .run(result.status, result.commandId);
       if (
         result.status === "applied" &&
         (result.relayState === "energized" || result.relayState === "deenergized")

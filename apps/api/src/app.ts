@@ -483,8 +483,9 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     "/api/v1/tariffs",
     { preHandler: requirePermission("tariff:manage") },
     (request, reply) => {
+      if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
       const tariff = tariffConfigSchema.parse(request.body);
-      if (!options.database.saveTariff(tariff)) {
+      if (!options.database.saveTariff(tariff, request.actor.actorId)) {
         return reply
           .code(409)
           .send({ error: "TARIFF_EXISTS", message: "Tariff ID already exists" });
@@ -501,7 +502,13 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       const body = z.object({ tariffId: z.string().uuid() }).strict().parse(request.body);
       try {
         return reply.code(200).send(options.database.calculateRunBill(params.runId, body.tariffId));
-      } catch {
+      } catch (error) {
+        if (error instanceof RangeError) {
+          return reply.code(422).send({
+            error: "TARIFF_NOT_VALID_FOR_PERIOD",
+            message: error.message,
+          });
+        }
         return reply
           .code(404)
           .send({ error: "RUN_OR_TARIFF_NOT_FOUND", message: "Run or tariff was not found" });

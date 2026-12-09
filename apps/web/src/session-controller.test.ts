@@ -10,6 +10,7 @@ import {
   type SessionInfo,
 } from "./session-controller.js";
 import type { SimulationRun } from "./simulation-utils.js";
+import type { TariffItem } from "./tariff-utils.js";
 
 function requestUrl(input: RequestInfo | URL): string {
   return typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -460,5 +461,387 @@ describe("Frontend session management and RBAC UI (SEC-003)", () => {
     expect(finalSnap.session?.role).toBe("operator");
     expect(finalSnap.dashboard).toBeDefined();
     expect(finalSnap.error).toBeUndefined();
+  });
+});
+
+describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
+  const defaultTariff: TariffItem = {
+    id: "00000000-0000-4000-8000-000000000001",
+    name: "Yerel demonstrasyon üç zamanlı tarife",
+    currency: "TRY",
+    validFrom: "2020-01-01T00:00:00+03:00",
+    demonstration: true,
+    pricesMicroliraPerKWh: {
+      t1: 2_500_000,
+      t2: 3_500_000,
+      t3: 1_750_000,
+      distribution: 1_000_000,
+    },
+    taxes: [{ code: "DEMO_VERGI", rateBasisPoints: 2_000 }],
+  };
+
+  it("shows Tarife Yönetimi button and panel only to admin, lists tariffs, creates new tariff, and updates billing on explicit calculation", async () => {
+    const tokens: Record<string, "viewer" | "operator" | "admin"> = {
+      "viewer-token-valid-1": "viewer",
+      "operator-token-valid": "operator",
+      "admin-token-valid-01": "admin",
+    };
+
+    const tariffs: TariffItem[] = [defaultTariff];
+    let currentDashboard = makeDashboard();
+    let tariffGetCalls = 0;
+
+    const fetchMock: typeof fetch = (input, init) => {
+      const url = requestUrl(input);
+      const auth = new Headers(init?.headers).get("authorization") ?? "";
+      const token = auth.replace(/^Bearer /, "");
+      const role = tokens[token];
+      if (!role) return Promise.resolve(jsonResponse({ error: "UNAUTHENTICATED" }, 401));
+
+      if (url.endsWith("/api/v1/session"))
+        return Promise.resolve(jsonResponse(sessionForRole(role)));
+      if (url.endsWith("/api/v1/simulation-runs")) {
+        return Promise.resolve(jsonResponse({ runs: [makeRun()] }));
+      }
+      if (url.endsWith("/api/v1/synthetic-scenarios")) {
+        return Promise.resolve(jsonResponse({ scenarios: [] }));
+      }
+      if (url.includes("/api/v1/dashboard")) {
+        return Promise.resolve(jsonResponse(currentDashboard));
+      }
+      if (url.includes("/measurements")) {
+        return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+      }
+      if (url.endsWith("/api/v1/tariffs") && (!init?.method || init.method === "GET")) {
+        tariffGetCalls += 1;
+        return Promise.resolve(jsonResponse({ tariffs }));
+      }
+      if (url.endsWith("/api/v1/tariffs") && init?.method === "POST") {
+        if (role !== "admin") {
+          return Promise.resolve(
+            jsonResponse({ error: "FORBIDDEN", message: "Permission is required" }, 403),
+          );
+        }
+        const rawBody = typeof init.body === "string" ? init.body : "";
+        const created = JSON.parse(rawBody) as TariffItem;
+        tariffs.unshift(created);
+        return Promise.resolve(jsonResponse({ created: true, tariff: created }, 201));
+      }
+      if (url.includes("/bills") && init?.method === "POST") {
+        const rawBody = typeof init?.body === "string" ? init.body : "";
+        const body = JSON.parse(rawBody) as { tariffId: string };
+        const matched = tariffs.find((item) => item.id === body.tariffId);
+        if (!matched)
+          return Promise.resolve(jsonResponse({ error: "RUN_OR_TARIFF_NOT_FOUND" }, 404));
+        const nextBilling = {
+          excluded_net_export_wh: 0,
+          tariff: {
+            name: matched.name,
+            demonstration: matched.demonstration,
+            pricesMicroliraPerKWh: matched.pricesMicroliraPerKWh,
+          },
+          bill: {
+            totalMicrolira: 61_250_000,
+            demonstration: matched.demonstration,
+            tariffId: matched.id,
+          },
+        };
+        currentDashboard = {
+          ...currentDashboard,
+          billing: nextBilling,
+        };
+        return Promise.resolve(jsonResponse({ bill: nextBilling.bill }, 200));
+      }
+      return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+    };
+
+    const controller = createHanSessionController({ fetchImpl: fetchMock });
+
+    // Viewer: no button, cannot open panel
+    await controller.connect("viewer-token-valid-1");
+    const viewerHtml = renderToStaticMarkup(createElement(App, { controller }));
+    expect(viewerHtml).not.toContain("Tarife Yönetimi");
+    expect(viewerHtml).not.toContain("tariff-management-panel");
+    await controller.openTariffPanel();
+    expect(controller.getSnapshot().showTariffPanel).toBe(false);
+    expect(tariffGetCalls).toBe(0);
+
+    // Operator: no button, cannot open panel
+    await controller.connect("operator-token-valid");
+    const operatorHtml = renderToStaticMarkup(createElement(App, { controller }));
+    expect(operatorHtml).not.toContain("Tarife Yönetimi");
+    expect(operatorHtml).not.toContain("tariff-management-panel");
+    await controller.openTariffPanel();
+    expect(controller.getSnapshot().showTariffPanel).toBe(false);
+    expect(tariffGetCalls).toBe(0);
+
+    // Admin: sees button, opens panel, sees active billing tariff
+    await controller.connect("admin-token-valid-01");
+    const adminClosedHtml = renderToStaticMarkup(createElement(App, { controller }));
+    expect(adminClosedHtml).toContain("Tarife Yönetimi");
+    expect(adminClosedHtml).not.toContain('id="tariff-management-panel"');
+
+    await controller.openTariffPanel();
+    expect(controller.getSnapshot().showTariffPanel).toBe(true);
+    expect(controller.getSnapshot().tariffs).toHaveLength(1);
+    const adminOpenHtml = renderToStaticMarkup(createElement(App, { controller }));
+    expect(adminOpenHtml).toContain('id="tariff-management-panel"');
+    expect(adminOpenHtml).toContain("Mevcut tarifeler");
+    expect(adminOpenHtml).toContain("Yeni tarife oluştur");
+    expect(adminOpenHtml).toContain("Aktif faturada");
+    expect(adminOpenHtml).toContain("2,50 TL/kWh");
+    expect(adminOpenHtml).toContain("3,50 TL/kWh");
+    expect(adminOpenHtml).toContain("1,75 TL/kWh");
+
+    // Admin submits invalid empty form -> rejected locally without POST
+    const invalidResult = await controller.createTariff();
+    expect(invalidResult).toBe(false);
+    expect(controller.getSnapshot().tariffFieldErrors.name).toBeDefined();
+    expect(tariffs).toHaveLength(1);
+
+    // Admin creates valid tariff with Turkish comma decimals -> list updates, billing unchanged until explicitly calculated
+    controller.updateTariffDraft({
+      name: "2026 Kış Tarifesi",
+      t1TlPerKwh: "2,80",
+      t2TlPerKwh: "4,20",
+      t3TlPerKwh: "1,60",
+      distributionTlPerKwh: "1,05",
+      validFrom: "2026-12-01",
+      validUntil: "2027-03-01",
+      demonstration: true,
+    });
+    const createdOk = await controller.createTariff();
+    expect(createdOk).toBe(true);
+    expect(controller.getSnapshot().tariffs).toHaveLength(2);
+    const newTariff = controller.getSnapshot().tariffs[0];
+    expect(newTariff?.name).toBe("2026 Kış Tarifesi");
+    expect(newTariff?.pricesMicroliraPerKWh).toEqual({
+      t1: 2_800_000,
+      t2: 4_200_000,
+      t3: 1_600_000,
+      distribution: 1_050_000,
+    });
+    // Existing bill snapshot was NOT silently overwritten by creating the tariff
+    expect(controller.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(defaultTariff.id);
+    // Draft was reset cleanly after creation
+    expect(controller.getSnapshot().tariffDraft.name).toBe("");
+
+    // Admin explicitly applies the new tariff to calculate bill for the selected run
+    const billedOk = await controller.calculateRunBill(newTariff!.id);
+    expect(billedOk).toBe(true);
+    expect(controller.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(newTariff!.id);
+    const updatedHtml = renderToStaticMarkup(createElement(App, { controller }));
+    expect(updatedHtml).toContain("2026 Kış Tarifesi");
+    expect(updatedHtml).toContain("61,25");
+  });
+
+  it("prevents duplicate tariff submissions while request is in flight and after form reset", async () => {
+    let postCount = 0;
+    const postGate = deferred<Response>();
+
+    const fetchMock: typeof fetch = (input, init) => {
+      const url = requestUrl(input);
+      if (url.endsWith("/api/v1/session")) {
+        return Promise.resolve(jsonResponse(sessionForRole("admin")));
+      }
+      if (url.endsWith("/api/v1/simulation-runs")) {
+        return Promise.resolve(jsonResponse({ runs: [makeRun()] }));
+      }
+      if (url.endsWith("/api/v1/synthetic-scenarios")) {
+        return Promise.resolve(jsonResponse({ scenarios: [] }));
+      }
+      if (url.includes("/api/v1/dashboard")) {
+        return Promise.resolve(jsonResponse(makeDashboard()));
+      }
+      if (url.includes("/measurements")) {
+        return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+      }
+      if (url.endsWith("/api/v1/tariffs") && (!init?.method || init.method === "GET")) {
+        return Promise.resolve(jsonResponse({ tariffs: [] }));
+      }
+      if (url.endsWith("/api/v1/tariffs") && init?.method === "POST") {
+        postCount += 1;
+        return postGate.promise;
+      }
+      return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+    };
+
+    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    await controller.connect("admin-token-valid-01");
+    await controller.openTariffPanel();
+
+    controller.updateTariffDraft({
+      name: "Çift Gönderim Testi",
+      t1TlPerKwh: "2,50",
+      t2TlPerKwh: "3,50",
+      t3TlPerKwh: "1,75",
+      distributionTlPerKwh: "1,00",
+      validFrom: "2026-12-01",
+    });
+
+    const firstPromise = controller.createTariff();
+    expect(controller.getSnapshot().creatingTariff).toBe(true);
+    const secondImmediateResult = await controller.createTariff();
+    expect(secondImmediateResult).toBe(false);
+    expect(postCount).toBe(1);
+
+    const payloadTariff: TariffItem = {
+      id: controller.getSnapshot().tariffDraft.draftId,
+      name: "Çift Gönderim Testi",
+      currency: "TRY",
+      validFrom: "2026-12-01T00:00:00+03:00",
+      demonstration: true,
+      pricesMicroliraPerKWh: {
+        t1: 2_500_000,
+        t2: 3_500_000,
+        t3: 1_750_000,
+        distribution: 1_000_000,
+      },
+      taxes: [],
+    };
+    postGate.resolve(jsonResponse({ created: true, tariff: payloadTariff }, 201));
+    expect(await firstPromise).toBe(true);
+    expect(postCount).toBe(1);
+
+    // Immediate extra submit after reset does not resubmit
+    expect(await controller.createTariff()).toBe(false);
+    expect(postCount).toBe(1);
+  });
+
+  it("closes tariff panel, clears protected form state, and ignores delayed admin responses on disconnect, 401, and role switch", async () => {
+    const delayedAdminTariffsGate = deferred<Response>();
+    let delayAdminTariffs = false;
+
+    const fetchMock: typeof fetch = (input, init) => {
+      const url = requestUrl(input);
+      const auth = new Headers(init?.headers).get("authorization") ?? "";
+      const token = auth.replace(/^Bearer /, "");
+
+      if (token === "admin-token-valid-01") {
+        if (url.endsWith("/api/v1/session")) {
+          return Promise.resolve(jsonResponse(sessionForRole("admin")));
+        }
+        if (url.endsWith("/api/v1/tariffs")) {
+          if (delayAdminTariffs) return delayedAdminTariffsGate.promise;
+          return Promise.resolve(
+            jsonResponse({
+              tariffs: [
+                {
+                  id: "00000000-0000-4000-8000-000000000001",
+                  name: "Admin Gizli Tarife",
+                  currency: "TRY",
+                  validFrom: "2026-01-01T00:00:00+03:00",
+                  demonstration: true,
+                  pricesMicroliraPerKWh: { t1: 1, t2: 2, t3: 3, distribution: 4 },
+                  taxes: [],
+                },
+              ],
+            }),
+          );
+        }
+      } else if (token === "operator-token-valid") {
+        if (url.endsWith("/api/v1/session")) {
+          return Promise.resolve(jsonResponse(sessionForRole("operator")));
+        }
+      } else if (token === "viewer-token-valid-1") {
+        if (url.endsWith("/api/v1/session")) {
+          return Promise.resolve(jsonResponse(sessionForRole("viewer")));
+        }
+      } else {
+        return Promise.resolve(jsonResponse({ error: "UNAUTHENTICATED" }, 401));
+      }
+
+      if (url.endsWith("/api/v1/simulation-runs")) {
+        return Promise.resolve(jsonResponse({ runs: [makeRun()] }));
+      }
+      if (url.endsWith("/api/v1/synthetic-scenarios")) {
+        return Promise.resolve(jsonResponse({ scenarios: [] }));
+      }
+      if (url.includes("/api/v1/dashboard")) {
+        return Promise.resolve(jsonResponse(makeDashboard()));
+      }
+      if (url.includes("/measurements")) {
+        return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+      }
+      return Promise.resolve(jsonResponse({ error: "UNAUTHENTICATED" }, 401));
+    };
+
+    const controller = createHanSessionController({ fetchImpl: fetchMock });
+
+    // 1. Admin opens panel and enters form draft, then switches to operator while a tariff request is in flight
+    await controller.connect("admin-token-valid-01");
+    await controller.openTariffPanel();
+    controller.updateTariffDraft({ name: "Taslak Tarife", t1TlPerKwh: "2,99" });
+
+    delayAdminTariffs = true;
+    const staleAdminLoad = controller.loadTariffs();
+
+    await controller.connect("operator-token-valid");
+    const operatorSnap = controller.getSnapshot();
+    expect(operatorSnap.session?.role).toBe("operator");
+    expect(operatorSnap.showTariffPanel).toBe(false);
+    expect(operatorSnap.tariffs).toEqual([]);
+    expect(operatorSnap.tariffDraft.name).toBe("");
+    expect(operatorSnap.tariffDraft.t1TlPerKwh).toBe("");
+
+    // Stale Admin tariff response resolves AFTER switching to operator
+    delayedAdminTariffsGate.resolve(
+      jsonResponse({
+        tariffs: [
+          {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Gecikmiş Admin Yanıtı",
+            currency: "TRY",
+            validFrom: "2026-01-01T00:00:00+03:00",
+            demonstration: true,
+            pricesMicroliraPerKWh: { t1: 1, t2: 2, t3: 3, distribution: 4 },
+            taxes: [],
+          },
+        ],
+      }),
+    );
+    await staleAdminLoad;
+
+    const afterStale = controller.getSnapshot();
+    expect(afterStale.session?.role).toBe("operator");
+    expect(afterStale.showTariffPanel).toBe(false);
+    expect(afterStale.tariffs).toEqual([]);
+
+    // 2. Admin reconnects, opens panel, enters draft, then disconnects -> state cleared
+    delayAdminTariffs = false;
+    await controller.connect("admin-token-valid-01");
+    await controller.openTariffPanel();
+    controller.updateTariffDraft({ name: "Silinecek Taslak", t1TlPerKwh: "4,50" });
+    controller.disconnect();
+    const afterDisconnect = controller.getSnapshot();
+    expect(afterDisconnect.connected).toBe(false);
+    expect(afterDisconnect.showTariffPanel).toBe(false);
+    expect(afterDisconnect.tariffs).toEqual([]);
+    expect(afterDisconnect.tariffDraft.name).toBe("");
+    expect(afterDisconnect.tariffDraft.t1TlPerKwh).toBe("");
+
+    // 3. Admin gets HTTP 401 during tariff load -> session cleared, panel closed, form cleared
+    let fail401 = false;
+    const auth401Fetch: typeof fetch = (input, init) => {
+      const url = requestUrl(input);
+      if (fail401 && url.endsWith("/api/v1/tariffs")) {
+        return Promise.resolve(jsonResponse({ error: "UNAUTHENTICATED" }, 401));
+      }
+      return fetchMock(input, init);
+    };
+    const controller401 = createHanSessionController({ fetchImpl: auth401Fetch });
+    await controller401.connect("admin-token-valid-01");
+    await controller401.openTariffPanel();
+    controller401.updateTariffDraft({ name: "401 Taslak", t2TlPerKwh: "5,00" });
+    fail401 = true;
+    await controller401.loadTariffs();
+
+    const after401 = controller401.getSnapshot();
+    expect(after401.connected).toBe(false);
+    expect(after401.showTariffPanel).toBe(false);
+    expect(after401.tariffs).toEqual([]);
+    expect(after401.tariffDraft.name).toBe("");
+    expect(after401.tariffDraft.t2TlPerKwh).toBe("");
+    expect(after401.error).toBe(SESSION_EXPIRED_ERROR_MESSAGE);
   });
 });

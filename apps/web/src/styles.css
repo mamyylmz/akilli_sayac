@@ -1128,6 +1128,212 @@ button.btn-danger-outline:disabled {
   gap: 0.5rem;
 }
 
+/* Billing Header & Admin Tariff Management Modal */
+.billing-header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+button.btn-compact {
+  min-height: 2rem;
+  padding: 0.3rem 0.7rem;
+  font-size: 0.8125rem;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background-color: rgba(38, 49, 46, 0.45);
+}
+
+.tariff-modal {
+  width: min(56rem, 100%);
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+  display: grid;
+  gap: 1.1rem;
+}
+
+.tariff-modal-header {
+  padding-bottom: 0.85rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.tariff-panel-sections {
+  display: grid;
+  gap: 1.25rem;
+}
+
+.tariff-subpanel {
+  display: grid;
+  gap: 0.85rem;
+  padding-top: 0.25rem;
+}
+
+.tariff-subpanel + .tariff-subpanel {
+  padding-top: 1.1rem;
+  border-top: 1px solid var(--border);
+}
+
+.tariff-list {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.tariff-card {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background-color: var(--page-bg);
+}
+
+.tariff-card-active {
+  border-color: var(--brand);
+  background-color: var(--surface);
+}
+
+.tariff-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.tariff-card-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.tariff-card-name {
+  color: var(--text-primary);
+  font-size: 0.95rem;
+}
+
+.tariff-card-id {
+  display: block;
+  margin-top: 0.15rem;
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+}
+
+.tariff-price-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+
+.tariff-price-cell {
+  display: grid;
+  gap: 0.15rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface);
+}
+
+.tariff-price-cell.gunduz {
+  border-left: 3px solid var(--tariff-day-line);
+}
+
+.tariff-price-cell.puant {
+  border-left: 3px solid var(--tariff-peak-line);
+}
+
+.tariff-price-cell.gece {
+  border-left: 3px solid var(--tariff-night-line);
+}
+
+.tariff-price-label {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.tariff-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.25rem;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+}
+
+.tariff-validity-note {
+  margin: 0;
+  color: var(--warning);
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+.tariff-form {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.tariff-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.tariff-field {
+  display: grid;
+  gap: 0.3rem;
+  align-content: start;
+}
+
+.tariff-field label {
+  color: var(--text-primary);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.field-error {
+  color: var(--danger);
+  font-size: 0.78rem;
+  font-weight: 550;
+}
+
+.tariff-taxes-box {
+  display: grid;
+  gap: 0.6rem;
+  padding: 0.8rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background-color: var(--page-bg);
+}
+
+.tariff-taxes-title {
+  color: var(--text-primary);
+  font-size: 0.84rem;
+  font-weight: 650;
+}
+
+.tariff-tax-row {
+  display: grid;
+  grid-template-columns: minmax(9rem, 1fr) minmax(7rem, 0.7fr) auto;
+  gap: 0.6rem;
+  align-items: end;
+}
+
+.tariff-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 1024px) {
   .measurements-grid {
@@ -1154,7 +1360,10 @@ button.btn-danger-outline:disabled {
   .run-facts-grid,
   .sub-details-grid,
   .soc-tariff-grid,
-  .test-form-grid {
+  .test-form-grid,
+  .tariff-price-grid,
+  .tariff-form-grid,
+  .tariff-tax-row {
     grid-template-columns: 1fr;
   }
   .instant-soc-block {

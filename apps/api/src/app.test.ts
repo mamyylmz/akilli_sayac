@@ -725,4 +725,185 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
       rawDb.close();
     }
   });
+
+  it("enforces tariff validation, duplicate ID rejection, period validity, and preserves prior billing snapshots", async () => {
+    const { app, rawDb } = createIsolatedRbacApp();
+    try {
+      // Unauthenticated requests to tariff endpoints return 401
+      expect((await app.inject({ method: "GET", url: "/api/v1/tariffs" })).statusCode).toBe(401);
+      expect(
+        (await app.inject({ method: "POST", url: "/api/v1/tariffs", payload: {} })).statusCode,
+      ).toBe(401);
+
+      // Seed a simulation run on 2026-12-05 (gets default demo tariff billing snapshot)
+      const synthRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/synthetic-runs",
+        headers: operatorHeaders,
+        payload: { scenario: "normal_day", day: "2026-12-05" },
+      });
+      expect(synthRes.statusCode).toBe(201);
+      const runId = synthRes.json<{ runId: string }>().runId;
+
+      const defaultSnapshotBefore = rawDb
+        .prepare("SELECT * FROM billing_snapshots WHERE run_id = ? AND tariff_id = ?")
+        .get(runId, DEFAULT_DEMO_TARIFF_ID) as Record<string, unknown>;
+      expect(defaultSnapshotBefore).toBeDefined();
+
+      // Reject negative / non-integer / invalid period range tariffs with 400
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/tariffs",
+            headers: adminHeaders,
+            payload: {
+              id: randomUUID(),
+              name: "Negatif Fiyat",
+              currency: "TRY",
+              validFrom: "2026-12-01T00:00:00+03:00",
+              demonstration: true,
+              pricesMicroliraPerKWh: { t1: -10, t2: 100, t3: 100, distribution: 100 },
+              taxes: [],
+            },
+          })
+        ).statusCode,
+      ).toBe(400);
+
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/tariffs",
+            headers: adminHeaders,
+            payload: {
+              id: randomUUID(),
+              name: "Geçersiz Tarih",
+              currency: "TRY",
+              validFrom: "2026-12-10T00:00:00+03:00",
+              validUntil: "2026-12-01T00:00:00+03:00",
+              demonstration: true,
+              pricesMicroliraPerKWh: { t1: 100, t2: 100, t3: 100, distribution: 100 },
+              taxes: [],
+            },
+          })
+        ).statusCode,
+      ).toBe(400);
+
+      // Create valid future tariff (not valid for 2026-12-05)
+      const futureTariffId = randomUUID();
+      const futureTariffRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/tariffs",
+        headers: adminHeaders,
+        payload: {
+          id: futureTariffId,
+          name: "Gelecek Tarife",
+          currency: "TRY",
+          validFrom: "2027-01-01T00:00:00+03:00",
+          demonstration: false,
+          pricesMicroliraPerKWh: {
+            t1: 3_000_000,
+            t2: 4_000_000,
+            t3: 2_000_000,
+            distribution: 1_000_000,
+          },
+          taxes: [],
+        },
+      });
+      expect(futureTariffRes.statusCode).toBe(201);
+
+      // Duplicate tariff ID is rejected with 409
+      const dupTariffRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/tariffs",
+        headers: adminHeaders,
+        payload: {
+          id: futureTariffId,
+          name: "Gelecek Tarife",
+          currency: "TRY",
+          validFrom: "2027-01-01T00:00:00+03:00",
+          demonstration: false,
+          pricesMicroliraPerKWh: {
+            t1: 3_000_000,
+            t2: 4_000_000,
+            t3: 2_000_000,
+            distribution: 1_000_000,
+          },
+          taxes: [],
+        },
+      });
+      expect(dupTariffRes.statusCode).toBe(409);
+
+      // Existing billing snapshot is unchanged after creating new tariffs
+      const snapshotCountAfterCreate = (
+        rawDb.prepare("SELECT COUNT(*) AS count FROM billing_snapshots").get() as { count: number }
+      ).count;
+      expect(snapshotCountAfterCreate).toBe(1);
+
+      // Applying future tariff to 2026-12-05 run fails with 422 TARIFF_NOT_VALID_FOR_PERIOD
+      const invalidPeriodBill = await app.inject({
+        method: "POST",
+        url: `/api/v1/simulation-runs/${runId}/bills`,
+        headers: adminHeaders,
+        payload: { tariffId: futureTariffId },
+      });
+      expect(invalidPeriodBill.statusCode).toBe(422);
+      expect(invalidPeriodBill.json()).toMatchObject({ error: "TARIFF_NOT_VALID_FOR_PERIOD" });
+
+      // Create tariff valid for 2026-12-05 and apply it explicitly
+      const validTariffId = randomUUID();
+      const validTariffRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/tariffs",
+        headers: adminHeaders,
+        payload: {
+          id: validTariffId,
+          name: "2026 Aralık Tarifesi",
+          currency: "TRY",
+          validFrom: "2026-12-01T00:00:00+03:00",
+          validUntil: "2026-12-31T00:00:00+03:00",
+          demonstration: true,
+          pricesMicroliraPerKWh: {
+            t1: 2_750_000,
+            t2: 3_900_000,
+            t3: 1_600_000,
+            distribution: 1_100_000,
+          },
+          taxes: [{ code: "KDV", rateBasisPoints: 2_000 }],
+        },
+      });
+      expect(validTariffRes.statusCode).toBe(201);
+
+      const newBillRes = await app.inject({
+        method: "POST",
+        url: `/api/v1/simulation-runs/${runId}/bills`,
+        headers: adminHeaders,
+        payload: { tariffId: validTariffId },
+      });
+      expect(newBillRes.statusCode).toBe(200);
+      expect(
+        newBillRes.json<{ bill: { tariffId: string; totalMicrolira: number } }>().bill.tariffId,
+      ).toBe(validTariffId);
+
+      // Prior default billing snapshot row remains completely intact
+      const defaultSnapshotAfter = rawDb
+        .prepare("SELECT * FROM billing_snapshots WHERE run_id = ? AND tariff_id = ?")
+        .get(runId, DEFAULT_DEMO_TARIFF_ID) as Record<string, unknown>;
+      expect(defaultSnapshotAfter).toEqual(defaultSnapshotBefore);
+
+      // Dashboard reflects the newly calculated bill
+      const dashAfter = await app.inject({
+        method: "GET",
+        url: `/api/v1/dashboard?runId=${runId}`,
+        headers: viewerHeaders,
+      });
+      expect(dashAfter.statusCode).toBe(200);
+      expect(
+        dashAfter.json<{ billing: { bill: { tariffId: string } } }>().billing.bill.tariffId,
+      ).toBe(validTariffId);
+    } finally {
+      rawDb.close();
+    }
+  });
 });

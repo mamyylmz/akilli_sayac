@@ -848,7 +848,7 @@ export class MeterDatabase {
       .all(bucketMinutes, bucketMinutes, runId, bucketMinutes);
   }
 
-  saveTariff(value: TariffConfig): boolean {
+  saveTariff(value: TariffConfig, actorId?: string): boolean {
     const tariff = tariffConfigSchema.parse(value);
     const result = this.#database
       .prepare(
@@ -865,6 +865,13 @@ export class MeterDatabase {
         tariff.demonstration ? 1 : 0,
         JSON.stringify(tariff),
       );
+    if (result.changes === 1 && actorId) {
+      this.#insertAudit(null, actorId, "tariff.created", new Date().toISOString(), {
+        tariffId: tariff.id,
+        name: tariff.name,
+        demonstration: tariff.demonstration,
+      });
+    }
     return result.changes === 1;
   }
 

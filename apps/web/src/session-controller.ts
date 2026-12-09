@@ -5,6 +5,14 @@ import {
   type SimulationEventItem,
   type SimulationRun,
 } from "./simulation-utils.js";
+import {
+  createEmptyTariffDraft,
+  validateTariffDraft,
+  type TariffFieldErrors,
+  type TariffFormDraft,
+  type TariffItem,
+  type TariffTaxDraft,
+} from "./tariff-utils.js";
 
 export interface SessionInfo {
   authenticated: boolean;
@@ -128,6 +136,15 @@ export interface HanSessionState {
   loading: boolean;
   statusMessage: string | undefined;
   error: string | undefined;
+  showTariffPanel: boolean;
+  tariffs: TariffItem[];
+  loadingTariffs: boolean;
+  creatingTariff: boolean;
+  calculatingBillTariffId: string | undefined;
+  tariffDraft: TariffFormDraft;
+  tariffFieldErrors: TariffFieldErrors;
+  tariffError: string | undefined;
+  tariffStatusMessage: string | undefined;
 }
 
 export const SESSION_EXPIRED_ERROR_MESSAGE =
@@ -169,6 +186,15 @@ function createInitialState(): HanSessionState {
     loading: false,
     statusMessage: undefined,
     error: undefined,
+    showTariffPanel: false,
+    tariffs: [],
+    loadingTariffs: false,
+    creatingTariff: false,
+    calculatingBillTariffId: undefined,
+    tariffDraft: createEmptyTariffDraft(),
+    tariffFieldErrors: {},
+    tariffError: undefined,
+    tariffStatusMessage: undefined,
   };
 }
 
@@ -195,6 +221,7 @@ export class HanSessionController {
   #sessionEpoch = 0;
   #connectAttempt = 0;
   #loadRunAttempt = 0;
+  #loadTariffsAttempt = 0;
   #state: HanSessionState = createInitialState();
 
   constructor(options: HanSessionControllerOptions = {}) {
@@ -264,6 +291,7 @@ export class HanSessionController {
 
       this.#sessionEpoch += 1;
       this.#loadRunAttempt += 1;
+      this.#loadTariffsAttempt += 1;
       this.#abortActiveSessionRequests();
 
       this.#updateState({
@@ -282,6 +310,15 @@ export class HanSessionController {
         creatingTest: false,
         error: undefined,
         statusMessage: undefined,
+        showTariffPanel: false,
+        tariffs: [],
+        loadingTariffs: false,
+        creatingTariff: false,
+        calculatingBillTariffId: undefined,
+        tariffDraft: createEmptyTariffDraft(),
+        tariffFieldErrors: {},
+        tariffError: undefined,
+        tariffStatusMessage: undefined,
       });
     } catch (caught) {
       if (controller.signal.aborted || isAbortError(caught) || attemptId !== this.#connectAttempt) {
@@ -320,6 +357,7 @@ export class HanSessionController {
     this.#sessionEpoch += 1;
     this.#connectAttempt += 1;
     this.#loadRunAttempt += 1;
+    this.#loadTariffsAttempt += 1;
     this.#connectController?.abort();
     this.#connectController = null;
     this.#abortActiveSessionRequests();
@@ -353,6 +391,7 @@ export class HanSessionController {
       const workspace = await this.#fetchWorkspace(activeToken, signal, resolution, preferredRunId);
       if (signal.aborted || epoch !== this.#sessionEpoch) return;
 
+      const isAdmin = workspace.sessionInfo.role === "admin";
       this.#updateState({
         connected: true,
         session: workspace.sessionInfo,
@@ -365,7 +404,23 @@ export class HanSessionController {
         loading: false,
         error: undefined,
         statusMessage: "Simülasyon verileri güncellendi.",
+        ...(isAdmin
+          ? {}
+          : {
+              showTariffPanel: false,
+              tariffs: [],
+              loadingTariffs: false,
+              creatingTariff: false,
+              calculatingBillTariffId: undefined,
+              tariffDraft: createEmptyTariffDraft(),
+              tariffFieldErrors: {},
+              tariffError: undefined,
+              tariffStatusMessage: undefined,
+            }),
       });
+      if (isAdmin && this.#state.showTariffPanel) {
+        await this.loadTariffs();
+      }
     } catch (caught) {
       if (signal.aborted || isAbortError(caught) || epoch !== this.#sessionEpoch) return;
       if (caught instanceof ApiClientError && caught.status === 401) {
@@ -489,6 +544,301 @@ export class HanSessionController {
     }
   }
 
+  async openTariffPanel(): Promise<void> {
+    if (!this.#state.connected || this.#state.session?.role !== "admin") return;
+    this.#updateState({
+      showTariffPanel: true,
+      tariffError: undefined,
+      tariffStatusMessage: undefined,
+    });
+    await this.loadTariffs();
+  }
+
+  closeTariffPanel(): void {
+    this.#updateState({
+      showTariffPanel: false,
+      tariffError: undefined,
+      tariffStatusMessage: undefined,
+      tariffFieldErrors: {},
+    });
+  }
+
+  updateTariffDraft(patch: Partial<TariffFormDraft>): void {
+    if (this.#state.session?.role !== "admin") return;
+    const nextFieldErrors: TariffFieldErrors = { ...this.#state.tariffFieldErrors };
+    for (const key of Object.keys(patch) as Array<keyof TariffFormDraft>) {
+      if (key in nextFieldErrors) {
+        delete nextFieldErrors[key as keyof TariffFieldErrors];
+      }
+    }
+    this.#updateState({
+      tariffDraft: { ...this.#state.tariffDraft, ...patch },
+      tariffFieldErrors: nextFieldErrors,
+      tariffError: undefined,
+    });
+  }
+
+  addTariffTaxRow(): void {
+    if (this.#state.session?.role !== "admin") return;
+    if (this.#state.tariffDraft.taxes.length >= 10) return;
+    const nextFieldErrors: TariffFieldErrors = { ...this.#state.tariffFieldErrors };
+    delete nextFieldErrors.taxes;
+    this.#updateState({
+      tariffDraft: {
+        ...this.#state.tariffDraft,
+        taxes: [...this.#state.tariffDraft.taxes, { code: "", ratePercent: "" }],
+      },
+      tariffFieldErrors: nextFieldErrors,
+      tariffError: undefined,
+    });
+  }
+
+  removeTariffTaxRow(index: number): void {
+    if (this.#state.session?.role !== "admin") return;
+    const nextTaxes = this.#state.tariffDraft.taxes.filter((_, idx) => idx !== index);
+    const nextFieldErrors: TariffFieldErrors = { ...this.#state.tariffFieldErrors };
+    delete nextFieldErrors.taxRows;
+    delete nextFieldErrors.taxes;
+    this.#updateState({
+      tariffDraft: { ...this.#state.tariffDraft, taxes: nextTaxes },
+      tariffFieldErrors: nextFieldErrors,
+      tariffError: undefined,
+    });
+  }
+
+  updateTariffTaxRow(index: number, patch: Partial<TariffTaxDraft>): void {
+    if (this.#state.session?.role !== "admin") return;
+    const nextTaxes = this.#state.tariffDraft.taxes.map((row, idx) =>
+      idx === index ? { ...row, ...patch } : row,
+    );
+    const nextFieldErrors: TariffFieldErrors = { ...this.#state.tariffFieldErrors };
+    if (nextFieldErrors.taxRows?.[index]) {
+      const nextRows = { ...nextFieldErrors.taxRows };
+      delete nextRows[index];
+      if (Object.keys(nextRows).length > 0) {
+        nextFieldErrors.taxRows = nextRows;
+      } else {
+        delete nextFieldErrors.taxRows;
+      }
+    }
+    this.#updateState({
+      tariffDraft: { ...this.#state.tariffDraft, taxes: nextTaxes },
+      tariffFieldErrors: nextFieldErrors,
+      tariffError: undefined,
+    });
+  }
+
+  resetTariffDraft(): void {
+    if (this.#state.session?.role !== "admin") return;
+    this.#updateState({
+      tariffDraft: createEmptyTariffDraft(),
+      tariffFieldErrors: {},
+      tariffError: undefined,
+    });
+  }
+
+  async loadTariffs(): Promise<void> {
+    const activeToken = this.#state.token;
+    if (!activeToken || this.#state.session?.role !== "admin") return;
+
+    const epoch = this.#sessionEpoch;
+    const requestId = ++this.#loadTariffsAttempt;
+    const { signal, release } = this.#createSessionSignal();
+
+    this.#updateState({
+      loadingTariffs: true,
+      tariffError: undefined,
+    });
+
+    try {
+      const response = await this.#requestJson<{ tariffs: TariffItem[] }>(
+        "/api/v1/tariffs",
+        activeToken,
+        { signal },
+      );
+      if (
+        signal.aborted ||
+        epoch !== this.#sessionEpoch ||
+        requestId !== this.#loadTariffsAttempt
+      ) {
+        return;
+      }
+      this.#updateState({
+        tariffs: response.tariffs,
+        loadingTariffs: false,
+        tariffError: undefined,
+      });
+    } catch (caught) {
+      if (signal.aborted || isAbortError(caught) || epoch !== this.#sessionEpoch) return;
+      if (caught instanceof ApiClientError && caught.status === 401) {
+        this.#invalidateSessionOn401(epoch);
+        return;
+      }
+      if (requestId !== this.#loadTariffsAttempt) return;
+      this.#updateState({
+        loadingTariffs: false,
+        tariffError: caught instanceof Error ? caught.message : "Tarife listesi yüklenemedi.",
+      });
+    } finally {
+      release();
+    }
+  }
+
+  async createTariff(): Promise<boolean> {
+    const activeToken = this.#state.token;
+    if (!activeToken || this.#state.session?.role !== "admin" || this.#state.creatingTariff) {
+      return false;
+    }
+
+    const validation = validateTariffDraft(this.#state.tariffDraft);
+    if (!validation.ok) {
+      this.#updateState({
+        tariffFieldErrors: validation.fieldErrors,
+        tariffError: validation.formError,
+        tariffStatusMessage: undefined,
+      });
+      return false;
+    }
+
+    const epoch = this.#sessionEpoch;
+    const { signal, release } = this.#createSessionSignal();
+
+    this.#updateState({
+      creatingTariff: true,
+      tariffFieldErrors: {},
+      tariffError: undefined,
+      tariffStatusMessage: undefined,
+    });
+
+    try {
+      const created = await this.#requestJson<{ created: boolean; tariff: TariffItem }>(
+        "/api/v1/tariffs",
+        activeToken,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(validation.payload),
+          signal,
+        },
+      );
+      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+
+      let nextTariffs = [
+        created.tariff,
+        ...this.#state.tariffs.filter((item) => item.id !== created.tariff.id),
+      ];
+      try {
+        const listRes = await this.#requestJson<{ tariffs: TariffItem[] }>(
+          "/api/v1/tariffs",
+          activeToken,
+          { signal },
+        );
+        if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+        nextTariffs = listRes.tariffs;
+      } catch (listError) {
+        if (
+          isAbortError(listError) ||
+          (listError instanceof ApiClientError && listError.status === 401)
+        ) {
+          throw listError;
+        }
+      }
+
+      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+
+      this.#updateState({
+        tariffs: nextTariffs,
+        creatingTariff: false,
+        tariffDraft: createEmptyTariffDraft(),
+        tariffFieldErrors: {},
+        tariffError: undefined,
+        tariffStatusMessage: `Yeni tarife kaydedildi: "${created.tariff.name}". Geçmiş fatura kayıtları değiştirilmedi.`,
+      });
+      return true;
+    } catch (caught) {
+      if (signal.aborted || isAbortError(caught) || epoch !== this.#sessionEpoch) return false;
+      if (caught instanceof ApiClientError && caught.status === 401) {
+        this.#invalidateSessionOn401(epoch);
+        return false;
+      }
+      this.#updateState({
+        creatingTariff: false,
+        tariffError: caught instanceof Error ? caught.message : "Tarife oluşturulamadı.",
+      });
+      return false;
+    } finally {
+      release();
+    }
+  }
+
+  async calculateRunBill(tariffId: string): Promise<boolean> {
+    const activeToken = this.#state.token;
+    const runId = this.#state.selectedRunId;
+    if (
+      !activeToken ||
+      !runId ||
+      this.#state.session?.role !== "admin" ||
+      this.#state.calculatingBillTariffId !== undefined
+    ) {
+      return false;
+    }
+
+    const epoch = this.#sessionEpoch;
+    const { signal, release } = this.#createSessionSignal();
+
+    this.#updateState({
+      calculatingBillTariffId: tariffId,
+      tariffError: undefined,
+      tariffStatusMessage: undefined,
+    });
+
+    try {
+      await this.#requestJson<Record<string, unknown>>(
+        `/api/v1/simulation-runs/${encodeURIComponent(runId)}/bills`,
+        activeToken,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ tariffId }),
+          signal,
+        },
+      );
+      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+
+      const snapshot = await this.#requestJson<DashboardResponse>(
+        `/api/v1/dashboard?runId=${encodeURIComponent(runId)}`,
+        activeToken,
+        { signal },
+      );
+      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+
+      const appliedTariffId = snapshot.billing?.bill?.tariffId;
+      this.#updateState({
+        dashboard: snapshot,
+        calculatingBillTariffId: undefined,
+        tariffError: undefined,
+        tariffStatusMessage:
+          appliedTariffId === tariffId
+            ? "Seçili çalıştırma için fatura hesaplandı ve Faturalandırma kartı güncellendi."
+            : "Bu çalıştırma ve tarife için mevcut fatura kaydı korundu (idempotent).",
+      });
+      return true;
+    } catch (caught) {
+      if (signal.aborted || isAbortError(caught) || epoch !== this.#sessionEpoch) return false;
+      if (caught instanceof ApiClientError && caught.status === 401) {
+        this.#invalidateSessionOn401(epoch);
+        return false;
+      }
+      this.#updateState({
+        calculatingBillTariffId: undefined,
+        tariffError: caught instanceof Error ? caught.message : "Fatura hesaplanamadı.",
+      });
+      return false;
+    } finally {
+      release();
+    }
+  }
+
   #createSessionSignal(): { signal: AbortSignal; release: () => void } {
     const controller = new AbortController();
     this.#activeSessionControllers.add(controller);
@@ -511,6 +861,7 @@ export class HanSessionController {
     if (epoch !== this.#sessionEpoch) return false;
     this.#sessionEpoch += 1;
     this.#loadRunAttempt += 1;
+    this.#loadTariffsAttempt += 1;
     this.#abortActiveSessionRequests();
 
     this.#updateState({

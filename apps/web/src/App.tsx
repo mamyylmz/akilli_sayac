@@ -22,6 +22,8 @@ import {
   type PageSize,
   type SocPeriodStats,
 } from "./simulation-utils";
+import { TariffManagementPanel } from "./TariffManagementPanel";
+import { formatMicroliraAsTlPerKwh } from "./tariff-utils";
 
 export { DEFAULT_SCENARIOS, type SyntheticScenarioOption };
 
@@ -610,7 +612,9 @@ export function App({ controller: providedController }: { controller?: HanSessio
     loading,
     statusMessage,
     error,
+    showTariffPanel,
   } = state;
+  const isAdmin = session?.role === "admin";
 
   async function handleConnect(event: FormEvent) {
     event.preventDefault();
@@ -1078,9 +1082,28 @@ export function App({ controller: providedController }: { controller?: HanSessio
                       {tariff?.name ?? "Sabitlenmiş tarife snapshot’ı"}
                     </p>
                   </div>
-                  {tariff?.demonstration ? (
-                    <span className="status-chip warning">Demonstrasyon fiyatı</span>
-                  ) : null}
+                  <div className="billing-header-actions">
+                    {tariff?.demonstration ? (
+                      <span className="status-chip warning">Demonstrasyon fiyatı</span>
+                    ) : null}
+                    {isAdmin ? (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-compact"
+                        aria-expanded={showTariffPanel}
+                        aria-controls="tariff-management-panel"
+                        onClick={() => {
+                          if (showTariffPanel) {
+                            controller.closeTariffPanel();
+                          } else {
+                            void controller.openTariffPanel();
+                          }
+                        }}
+                      >
+                        Tarife Yönetimi
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
 
                 <div>
@@ -1104,13 +1127,13 @@ export function App({ controller: providedController }: { controller?: HanSessio
                     <span className="sub-detail-label">Tarife (T1 / T2 / T3)</span>
                     <strong className="sub-detail-value">
                       {tariff?.pricesMicroliraPerKWh
-                        ? `${formatNumber((tariff.pricesMicroliraPerKWh.t1 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t2 ?? 0) / 1_000_000, 2)} / ${formatNumber((tariff.pricesMicroliraPerKWh.t3 ?? 0) / 1_000_000, 2)} TL/kWh`
+                        ? `${formatMicroliraAsTlPerKwh(tariff.pricesMicroliraPerKWh.t1) ?? "—"} / ${formatMicroliraAsTlPerKwh(tariff.pricesMicroliraPerKWh.t2) ?? "—"} / ${formatMicroliraAsTlPerKwh(tariff.pricesMicroliraPerKWh.t3) ?? "—"} TL/kWh`
                         : "—"}
                     </strong>
                     <span className="sub-detail-note">
                       Dağıtım:{" "}
                       {tariff?.pricesMicroliraPerKWh?.distribution !== undefined
-                        ? `${formatNumber(tariff.pricesMicroliraPerKWh.distribution / 1_000_000, 2)} TL/kWh`
+                        ? `${formatMicroliraAsTlPerKwh(tariff.pricesMicroliraPerKWh.distribution) ?? "—"} TL/kWh`
                         : "—"}{" "}
                       · İhracat: {dashboard?.billing?.excluded_net_export_wh ?? 0} Wh
                     </span>
@@ -1118,6 +1141,15 @@ export function App({ controller: providedController }: { controller?: HanSessio
                 </div>
               </section>
             </div>
+
+            {isAdmin ? (
+              <TariffManagementPanel
+                controller={controller}
+                state={state}
+                activeBillingTariffId={bill?.tariffId}
+                activeRunDay={activeRunMeta.day}
+              />
+            ) : null}
 
             <section id="events-section" className="card" aria-labelledby="events-title">
               <div className="section-header-bar">

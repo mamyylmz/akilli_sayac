@@ -407,6 +407,12 @@ export function formatApiErrorMessage(status: number, code?: string, message?: s
   if (status === 403 && code === "ORIGIN_NOT_ALLOWED") {
     return "Sayfa kökeni API tarafından reddedildi. Uygulamayı http://127.0.0.1:5173 üzerinden açtığınızdan emin olun.";
   }
+  if (status === 409 && code === "TARIFF_EXISTS") {
+    return "Bu tarife kimliği zaten kayıtlı; mükerrer kayıt oluşturulmadı.";
+  }
+  if (status === 422 && code === "TARIFF_NOT_VALID_FOR_PERIOD") {
+    return "Seçilen tarife bu simülasyon çalıştırmasının tarih aralığı için geçerli değil.";
+  }
   if (status === 429) {
     return "Çok fazla istek gönderildi. Lütfen kısa bir süre bekleyip tekrar deneyin.";
   }

@@ -1087,7 +1087,10 @@ export function App({ controller: providedController }: { controller?: HanSessio
                   <div>
                     <h2 id="billing-title">Faturalandırma</h2>
                     <p className="section-subtitle">
-                      {tariff?.name ?? "Sabitlenmiş tarife snapshot’ı"}
+                      {tariff?.name ?? "Aktif tarife bilgisi"}
+                      {dashboard?.billing?.pricing_mode === "current_demonstration"
+                        ? " · Güncel demonstrasyon fiyatlaması"
+                        : ""}
                     </p>
                   </div>
                   <div className="billing-header-actions">
@@ -1118,6 +1121,13 @@ export function App({ controller: providedController }: { controller?: HanSessio
                   <span className="hero-stat-label">Hesaplanan toplam bedel</span>
                   <p className="hero-stat-value">{formatMoney(bill?.totalMicrolira) ?? "—"}</p>
                 </div>
+
+                {dashboard?.billing?.active_tariff_error ? (
+                  <div role="alert" className="banner banner-error">
+                    <strong>Aktif tarife kullanılamıyor:</strong>{" "}
+                    {dashboard.billing.active_tariff_error}
+                  </div>
+                ) : null}
 
                 <div className="sub-details-grid">
                   <div className="sub-detail-item">
@@ -1154,8 +1164,7 @@ export function App({ controller: providedController }: { controller?: HanSessio
               <TariffManagementPanel
                 controller={controller}
                 state={state}
-                activeBillingTariffId={bill?.tariffId}
-                activeRunDay={activeRunMeta.day}
+                activeBillingTariffId={state.activeTariffId ?? bill?.tariffId}
               />
             ) : null}
 

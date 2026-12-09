@@ -93,7 +93,12 @@ export interface DashboardResponse {
   };
   billing?: {
     excluded_net_export_wh?: number;
+    pricing_mode?: "current_demonstration" | "unusable";
+    simulation_day?: string;
+    active_tariff_status?: "active" | "archived" | "not_yet_active" | "expired";
+    active_tariff_error?: string;
     tariff?: {
+      id?: string;
       name?: string;
       demonstration?: boolean;
       pricesMicroliraPerKWh?: { t1?: number; t2?: number; t3?: number; distribution?: number };
@@ -143,7 +148,8 @@ export interface HanSessionState {
   editingTariffList: boolean;
   confirmDeleteTariffId: string | undefined;
   deletingTariffId: string | undefined;
-  calculatingBillTariffId: string | undefined;
+  activeTariffId: string | undefined;
+  activatingTariffId: string | undefined;
   tariffDraft: TariffFormDraft;
   tariffFieldErrors: TariffFieldErrors;
   tariffError: string | undefined;
@@ -196,7 +202,8 @@ function createInitialState(now: Date = new Date()): HanSessionState {
     editingTariffList: false,
     confirmDeleteTariffId: undefined,
     deletingTariffId: undefined,
-    calculatingBillTariffId: undefined,
+    activeTariffId: undefined,
+    activatingTariffId: undefined,
     tariffDraft: createEmptyTariffDraft(now),
     tariffFieldErrors: {},
     tariffError: undefined,
@@ -207,6 +214,7 @@ function createInitialState(now: Date = new Date()): HanSessionState {
 interface WorkspacePayload {
   sessionInfo: SessionInfo;
   runs: SimulationRun[];
+  activeTariffId: string | undefined;
   scenarios: SyntheticScenarioOption[];
   selectedRunId: string;
   dashboard: DashboardResponse;
@@ -334,7 +342,8 @@ export class HanSessionController {
         editingTariffList: false,
         confirmDeleteTariffId: undefined,
         deletingTariffId: undefined,
-        calculatingBillTariffId: undefined,
+        activeTariffId: workspace.activeTariffId,
+        activatingTariffId: undefined,
         tariffDraft: createEmptyTariffDraft(this.#now()),
         tariffFieldErrors: {},
         tariffError: undefined,
@@ -422,6 +431,7 @@ export class HanSessionController {
         dashboard: workspace.dashboard,
         series: workspace.series,
         scenarios: workspace.scenarios,
+        activeTariffId: workspace.activeTariffId,
         eventPage: 1,
         loading: false,
         error: undefined,
@@ -436,7 +446,7 @@ export class HanSessionController {
               editingTariffList: false,
               confirmDeleteTariffId: undefined,
               deletingTariffId: undefined,
-              calculatingBillTariffId: undefined,
+              activatingTariffId: undefined,
               tariffDraft: createEmptyTariffDraft(this.#now()),
               tariffFieldErrors: {},
               tariffError: undefined,
@@ -493,6 +503,10 @@ export class HanSessionController {
         eventPage: 1,
         dashboard: snapshot,
         series: timeline.measurements,
+        activeTariffId:
+          snapshot.billing?.tariff?.id ??
+          snapshot.billing?.bill?.tariffId ??
+          this.#state.activeTariffId,
         error: undefined,
       });
     } catch (caught) {
@@ -549,6 +563,7 @@ export class HanSessionController {
         dashboard: workspace.dashboard,
         series: workspace.series,
         scenarios: workspace.scenarios,
+        activeTariffId: workspace.activeTariffId,
         eventPage: 1,
         creatingTest: false,
         error: undefined,
@@ -623,7 +638,7 @@ export class HanSessionController {
       this.#state.session?.role !== "admin" ||
       this.#state.deletingTariffId !== undefined ||
       this.#state.creatingTariff ||
-      this.#state.calculatingBillTariffId !== undefined
+      this.#state.activatingTariffId !== undefined
     ) {
       return false;
     }
@@ -785,11 +800,10 @@ export class HanSessionController {
     });
 
     try {
-      const response = await this.#requestJson<{ tariffs: TariffItem[] }>(
-        "/api/v1/tariffs",
-        activeToken,
-        { signal },
-      );
+      const response = await this.#requestJson<{
+        tariffs: TariffItem[];
+        activeTariffId?: string;
+      }>("/api/v1/tariffs", activeToken, { signal });
       if (
         signal.aborted ||
         epoch !== this.#sessionEpoch ||
@@ -799,6 +813,7 @@ export class HanSessionController {
       }
       this.#updateState({
         tariffs: response.tariffs,
+        activeTariffId: response.activeTariffId ?? this.#state.activeTariffId,
         loadingTariffs: false,
         tariffError: undefined,
       });
@@ -905,14 +920,14 @@ export class HanSessionController {
     }
   }
 
-  async calculateRunBill(tariffId: string): Promise<boolean> {
+  async activateTariff(tariffId: string): Promise<boolean> {
     const activeToken = this.#state.token;
-    const runId = this.#state.selectedRunId;
     if (
       !activeToken ||
-      !runId ||
       this.#state.session?.role !== "admin" ||
-      this.#state.calculatingBillTariffId !== undefined
+      this.#state.activatingTariffId !== undefined ||
+      this.#state.deletingTariffId !== undefined ||
+      this.#state.creatingTariff
     ) {
       return false;
     }
@@ -921,40 +936,40 @@ export class HanSessionController {
     const { signal, release } = this.#createSessionSignal();
 
     this.#updateState({
-      calculatingBillTariffId: tariffId,
+      activatingTariffId: tariffId,
       tariffError: undefined,
       tariffStatusMessage: undefined,
     });
 
     try {
-      await this.#requestJson<Record<string, unknown>>(
-        `/api/v1/simulation-runs/${encodeURIComponent(runId)}/bills`,
-        activeToken,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ tariffId }),
-          signal,
-        },
-      );
+      const activated = await this.#requestJson<{
+        tariffId: string;
+        tariff: TariffItem;
+        selectedAt: string;
+        selectedBy: string;
+      }>("/api/v1/tariffs/active", activeToken, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tariffId }),
+        signal,
+      });
       if (signal.aborted || epoch !== this.#sessionEpoch) return false;
 
-      const snapshot = await this.#requestJson<DashboardResponse>(
-        `/api/v1/dashboard?runId=${encodeURIComponent(runId)}`,
-        activeToken,
-        { signal },
-      );
+      const runId = this.#state.selectedRunId;
+      const dashboardUrl = runId
+        ? `/api/v1/dashboard?runId=${encodeURIComponent(runId)}`
+        : "/api/v1/dashboard";
+      const snapshot = await this.#requestJson<DashboardResponse>(dashboardUrl, activeToken, {
+        signal,
+      });
       if (signal.aborted || epoch !== this.#sessionEpoch) return false;
 
-      const appliedTariffId = snapshot.billing?.bill?.tariffId;
       this.#updateState({
         dashboard: snapshot,
-        calculatingBillTariffId: undefined,
+        activeTariffId: activated.tariffId,
+        activatingTariffId: undefined,
         tariffError: undefined,
-        tariffStatusMessage:
-          appliedTariffId === tariffId
-            ? "Seçili çalıştırma için aktif fatura tarifesi güncellendi ve Faturalandırma kartına yansıtıldı."
-            : "Bu çalıştırma ve tarife için mevcut fatura kaydı korundu.",
+        tariffStatusMessage: `"${activated.tariff.name}" sistem geneli aktif tarife olarak seçildi ve Faturalandırma kartına yansıtıldı.`,
       });
       return true;
     } catch (caught) {
@@ -964,8 +979,8 @@ export class HanSessionController {
         return false;
       }
       this.#updateState({
-        calculatingBillTariffId: undefined,
-        tariffError: caught instanceof Error ? caught.message : "Fatura hesaplanamadı.",
+        activatingTariffId: undefined,
+        tariffError: caught instanceof Error ? caught.message : "Aktif tarife güncellenemedi.",
       });
       return false;
     } finally {
@@ -975,8 +990,8 @@ export class HanSessionController {
 
   /**
    * Low-cost controlled background synchronization for Viewer scope.
-   * Checks whether the active Viewer simulation run changed and atomically reloads
-   * dashboard + measurements only when a new active run is detected.
+   * Checks whether the active Viewer simulation run or global active tariff changed
+   * and atomically reloads dashboard + measurements only when a change is detected.
    */
   async pollViewerActiveRun(): Promise<boolean> {
     const activeToken = this.#state.token;
@@ -995,19 +1010,22 @@ export class HanSessionController {
     this.#viewerPollInFlight = true;
 
     try {
-      const runsResponse = await this.#requestJson<{ runs: SimulationRun[] }>(
-        "/api/v1/simulation-runs",
-        activeToken,
-        { signal },
-      );
+      const runsResponse = await this.#requestJson<{
+        runs: SimulationRun[];
+        activeTariffId?: string;
+      }>("/api/v1/simulation-runs", activeToken, { signal });
       if (signal.aborted || epoch !== this.#sessionEpoch) return false;
 
       const target = runsResponse.runs.find((run) => run.active === 1) ?? runsResponse.runs[0];
       const targetRunId = target?.run_id ?? "";
+      const nextActiveTariffId = runsResponse.activeTariffId;
+      const tariffChanged =
+        nextActiveTariffId !== undefined && nextActiveTariffId !== this.#state.activeTariffId;
 
       if (
         targetRunId === this.#state.selectedRunId &&
-        (!targetRunId || this.#state.dashboard?.run?.run_id === targetRunId)
+        (!targetRunId || this.#state.dashboard?.run?.run_id === targetRunId) &&
+        !tariffChanged
       ) {
         this.#viewerPollFailures = 0;
         return true;
@@ -1019,6 +1037,7 @@ export class HanSessionController {
           runs: runsResponse.runs,
           selectedRunId: "",
           series: [],
+          activeTariffId: nextActiveTariffId ?? this.#state.activeTariffId,
         });
         return true;
       }
@@ -1043,6 +1062,11 @@ export class HanSessionController {
         selectedRunId: target.run_id,
         dashboard: snapshot,
         series: timeline.measurements,
+        activeTariffId:
+          nextActiveTariffId ??
+          snapshot.billing?.tariff?.id ??
+          snapshot.billing?.bill?.tariffId ??
+          this.#state.activeTariffId,
         eventPage: 1,
         error: undefined,
       });
@@ -1156,9 +1180,13 @@ export class HanSessionController {
   ): Promise<WorkspacePayload> {
     const [sessionInfo, runsResponse] = await Promise.all([
       this.#requestJson<SessionInfo>("/api/v1/session", bearerToken, { signal }),
-      this.#requestJson<{ runs: SimulationRun[] }>("/api/v1/simulation-runs", bearerToken, {
-        signal,
-      }),
+      this.#requestJson<{ runs: SimulationRun[]; activeTariffId?: string }>(
+        "/api/v1/simulation-runs",
+        bearerToken,
+        {
+          signal,
+        },
+      ),
     ]);
 
     let scenarios = [...this.#state.scenarios];
@@ -1201,6 +1229,10 @@ export class HanSessionController {
       return {
         sessionInfo,
         runs: runsResponse.runs,
+        activeTariffId:
+          runsResponse.activeTariffId ??
+          snapshot.billing?.tariff?.id ??
+          snapshot.billing?.bill?.tariffId,
         scenarios,
         selectedRunId: target.run_id,
         dashboard: snapshot,
@@ -1215,6 +1247,10 @@ export class HanSessionController {
     return {
       sessionInfo,
       runs: runsResponse.runs,
+      activeTariffId:
+        runsResponse.activeTariffId ??
+        dashboard.billing?.tariff?.id ??
+        dashboard.billing?.bill?.tariffId,
       scenarios,
       selectedRunId: "",
       dashboard,

@@ -1,10 +1,10 @@
 import { useEffect, type FormEvent } from "react";
 import type { HanSessionController, HanSessionState } from "./session-controller";
-import { formatCalendarDay, formatRunTimestamp } from "./simulation-utils";
+import { formatRunTimestamp } from "./simulation-utils";
 import {
   formatBasisPointsPercent,
   formatMicroliraAsTlPerKwh,
-  isTariffValidForDay,
+  isTariffCurrentlyValid,
   todayTurkeyDateString,
 } from "./tariff-utils";
 
@@ -12,14 +12,12 @@ interface TariffManagementPanelProps {
   controller: HanSessionController;
   state: HanSessionState;
   activeBillingTariffId: string | undefined;
-  activeRunDay: string | undefined;
 }
 
 export function TariffManagementPanel({
   controller,
   state,
   activeBillingTariffId,
-  activeRunDay,
 }: TariffManagementPanelProps) {
   const {
     showTariffPanel,
@@ -30,16 +28,17 @@ export function TariffManagementPanel({
     editingTariffList,
     confirmDeleteTariffId,
     deletingTariffId,
-    calculatingBillTariffId,
+    activeTariffId,
+    activatingTariffId,
     tariffDraft,
     tariffFieldErrors,
     tariffError,
     tariffStatusMessage,
-    selectedRunId,
   } = state;
 
   const isBusy =
-    creatingTariff || calculatingBillTariffId !== undefined || deletingTariffId !== undefined;
+    creatingTariff || activatingTariffId !== undefined || deletingTariffId !== undefined;
+  const resolvedActiveTariffId = activeTariffId ?? activeBillingTariffId;
 
   useEffect(() => {
     if (!showTariffPanel || session?.role !== "admin") return;
@@ -85,8 +84,8 @@ export function TariffManagementPanel({
             <span className="eyebrow-label">Yönetici Yetkisi · tariff:manage</span>
             <h2 id="tariff-modal-title">Tarife Yönetimi</h2>
             <p className="section-subtitle">
-              Mevcut tarifeleri inceleyin, yeni üç zamanlı tarife oluşturun veya seçili çalıştırma
-              için fatura hesaplayın.
+              Mevcut tarifeleri inceleyin, yeni üç zamanlı tarife oluşturun veya sistem geneli aktif
+              faturalandırma tarifesini seçin.
             </p>
           </div>
           <button
@@ -119,7 +118,7 @@ export function TariffManagementPanel({
                 <p className="field-hint">
                   {editingTariffList
                     ? "Liste düzenleme modu açık. Kaldırmak istediğiniz tarifeyi seçip onaylayın; geçmiş fatura kayıtları korunur."
-                    : "Kayıtlı tarife tanımları (TRY · TL/kWh). Yalnızca faturalandırma snapshot’ında doğrulanan tarife aktif olarak işaretlenir."}
+                    : "Kayıtlı tarife tanımları (TRY · TL/kWh). Seçilen aktif tarife tüm simülasyon senaryoları ve roller için faturalandırmada kullanılır."}
                 </p>
               </div>
               <div className="tariff-list-actions">
@@ -150,26 +149,24 @@ export function TariffManagementPanel({
             ) : (
               <div className="tariff-list">
                 {tariffs.map((item) => {
-                  const isActiveBillTariff =
-                    activeBillingTariffId !== undefined && item.id === activeBillingTariffId;
-                  const validForSelectedRun = isTariffValidForDay(item, activeRunDay);
-                  const isCalculatingThis = calculatingBillTariffId === item.id;
+                  const isActiveTariff =
+                    resolvedActiveTariffId !== undefined && item.id === resolvedActiveTariffId;
+                  const validNow = isTariffCurrentlyValid(item);
+                  const isActivatingThis = activatingTariffId === item.id;
                   const isConfirmingDelete = confirmDeleteTariffId === item.id;
                   const isDeletingThis = deletingTariffId === item.id;
 
                   return (
                     <article
                       key={item.id}
-                      className={
-                        isActiveBillTariff ? "tariff-card tariff-card-active" : "tariff-card"
-                      }
+                      className={isActiveTariff ? "tariff-card tariff-card-active" : "tariff-card"}
                     >
                       <div className="tariff-card-top">
                         <div>
                           <div className="tariff-card-title-row">
                             <strong className="tariff-card-name">{item.name}</strong>
-                            {isActiveBillTariff ? (
-                              <span className="status-chip brand">Aktif faturada</span>
+                            {isActiveTariff ? (
+                              <span className="status-chip brand">Aktif tarife</span>
                             ) : null}
                             {item.demonstration ? (
                               <span className="status-chip warning">Demonstrasyon</span>
@@ -208,14 +205,14 @@ export function TariffManagementPanel({
                               {isDeletingThis ? "Kaldırılıyor…" : "Kaldır"}
                             </button>
                           )
-                        ) : selectedRunId && !isActiveBillTariff ? (
+                        ) : !isActiveTariff ? (
                           <button
                             type="button"
                             className="btn-secondary btn-compact"
                             disabled={isBusy}
-                            onClick={() => void controller.calculateRunBill(item.id)}
+                            onClick={() => void controller.activateTariff(item.id)}
                           >
-                            {isCalculatingThis ? "Hesaplanıyor…" : "Bu tarife ile fatura hesapla"}
+                            {isActivatingThis ? "Aktifleştiriliyor…" : "Aktif Tarife Yap"}
                           </button>
                         ) : null}
                       </div>
@@ -273,11 +270,10 @@ export function TariffManagementPanel({
                         ) : null}
                       </div>
 
-                      {selectedRunId && validForSelectedRun === false && !isActiveBillTariff ? (
+                      {!validNow && !isActiveTariff ? (
                         <p className="tariff-validity-note">
-                          Not: Seçili çalıştırma günü (
-                          {activeRunDay ? formatCalendarDay(activeRunDay) : "—"}) bu tarifenin
-                          geçerlilik aralığı dışında.
+                          Not: Bu tarife şu anki tarih itibarıyla geçerlilik aralığı dışında (henüz
+                          yürürlüğe girmemiş veya süresi dolmuş).
                         </p>
                       ) : null}
                     </article>
@@ -565,10 +561,7 @@ export function TariffManagementPanel({
                 >
                   Formu temizle
                 </button>
-                <button
-                  type="submit"
-                  disabled={creatingTariff || calculatingBillTariffId !== undefined}
-                >
+                <button type="submit" disabled={creatingTariff || activatingTariffId !== undefined}>
                   {creatingTariff ? "Tarife kaydediliyor…" : "Tarifeyi kaydet"}
                 </button>
               </div>

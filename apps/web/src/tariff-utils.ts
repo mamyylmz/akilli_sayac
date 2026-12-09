@@ -423,6 +423,25 @@ export function isTariffValidForDay(
   return true;
 }
 
+/**
+ * Checks whether a tariff is currently valid at `now`, matching the global
+ * active tariff validation (`now >= validFrom && now < validUntil`).
+ */
+export function isTariffCurrentlyValid(
+  tariff: Pick<TariffItem, "validFrom" | "validUntil">,
+  now: Date = new Date(),
+): boolean {
+  const nowMs = now.getTime();
+  const validFromMs = Date.parse(tariff.validFrom);
+  if (!Number.isFinite(nowMs) || !Number.isFinite(validFromMs)) return false;
+  if (nowMs < validFromMs) return false;
+  if (tariff.validUntil) {
+    const validUntilMs = Date.parse(tariff.validUntil);
+    if (!Number.isFinite(validUntilMs) || nowMs >= validUntilMs) return false;
+  }
+  return true;
+}
+
 /** Formats basis points (e.g. `2000`) as Turkish percentage string (`%20`). */
 export function formatBasisPointsPercent(rateBasisPoints: number): string {
   const whole = Math.floor(rateBasisPoints / 100);

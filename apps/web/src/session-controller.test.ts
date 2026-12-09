@@ -547,15 +547,18 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
         tariffs.unshift(created);
         return Promise.resolve(jsonResponse({ created: true, tariff: created }, 201));
       }
-      if (url.includes("/bills") && init?.method === "POST") {
+      if (url.endsWith("/api/v1/tariffs/active") && init?.method === "POST") {
         const rawBody = typeof init?.body === "string" ? init.body : "";
         const body = JSON.parse(rawBody) as { tariffId: string };
         const matched = tariffs.find((item) => item.id === body.tariffId);
-        if (!matched)
-          return Promise.resolve(jsonResponse({ error: "RUN_OR_TARIFF_NOT_FOUND" }, 404));
+        if (!matched) {
+          return Promise.resolve(jsonResponse({ error: "TARIFF_NOT_FOUND" }, 404));
+        }
         const nextBilling = {
           excluded_net_export_wh: 0,
+          pricing_mode: "current_demonstration" as const,
           tariff: {
+            id: matched.id,
             name: matched.name,
             demonstration: matched.demonstration,
             pricesMicroliraPerKWh: matched.pricesMicroliraPerKWh,
@@ -570,7 +573,17 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
           ...currentDashboard,
           billing: nextBilling,
         };
-        return Promise.resolve(jsonResponse({ bill: nextBilling.bill }, 200));
+        return Promise.resolve(
+          jsonResponse(
+            {
+              tariffId: matched.id,
+              tariff: matched,
+              selectedAt: "2026-12-01T12:00:00Z",
+              selectedBy: "admin-1",
+            },
+            200,
+          ),
+        );
       }
       return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
     };
@@ -611,7 +624,7 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
     expect(adminOpenHtml).toContain('id="tariff-management-panel"');
     expect(adminOpenHtml).toContain("Mevcut tarifeler");
     expect(adminOpenHtml).toContain("Yeni tarife oluştur");
-    expect(adminOpenHtml).toContain("Aktif faturada");
+    expect(adminOpenHtml).toContain("Aktif tarife");
     expect(adminOpenHtml).toContain("2,50 TL/kWh");
     expect(adminOpenHtml).toContain("3,50 TL/kWh");
     expect(adminOpenHtml).toContain("1,75 TL/kWh");
@@ -636,6 +649,9 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
     const createdOk = await controller.createTariff();
     expect(createdOk).toBe(true);
     expect(controller.getSnapshot().tariffs).toHaveLength(2);
+    const panelWithActivateBtn = renderToStaticMarkup(createElement(App, { controller }));
+    expect(panelWithActivateBtn).toContain("Aktif Tarife Yap");
+    expect(panelWithActivateBtn).not.toContain("Bu tarife ile fatura hesapla");
     const newTariff = controller.getSnapshot().tariffs[0];
     expect(newTariff?.name).toBe("2026 Kış Tarifesi");
     expect(newTariff?.pricesMicroliraPerKWh).toEqual({
@@ -649,9 +665,10 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
     // Draft was reset cleanly after creation
     expect(controller.getSnapshot().tariffDraft.name).toBe("");
 
-    // Admin explicitly applies the new tariff to calculate bill for the selected run
-    const billedOk = await controller.calculateRunBill(newTariff!.id);
-    expect(billedOk).toBe(true);
+    // Admin explicitly activates the new tariff globally across the system
+    const activatedOk = await controller.activateTariff(newTariff!.id);
+    expect(activatedOk).toBe(true);
+    expect(controller.getSnapshot().activeTariffId).toBe(newTariff!.id);
     expect(controller.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(newTariff!.id);
     const updatedHtml = renderToStaticMarkup(createElement(App, { controller }));
     expect(updatedHtml).toContain("2026 Kış Tarifesi");
@@ -925,7 +942,7 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
         return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
       }
       if (url.endsWith("/api/v1/tariffs") && (!init?.method || init.method === "GET")) {
-        return Promise.resolve(jsonResponse({ tariffs }));
+        return Promise.resolve(jsonResponse({ tariffs, activeTariffId: activeTariff.id }));
       }
       if (url.includes("/api/v1/tariffs/") && init?.method === "DELETE") {
         deleteCalls += 1;
@@ -953,14 +970,25 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
           }),
         );
       }
-      if (url.includes("/bills") && init?.method === "POST") {
+      if (url.endsWith("/api/v1/tariffs/active") && init?.method === "POST") {
         const rawBody = typeof init.body === "string" ? init.body : "";
         const body = JSON.parse(rawBody) as { tariffId: string };
         const matched = tariffs.find((item) => item.id === body.tariffId);
-        if (!matched)
-          return Promise.resolve(jsonResponse({ error: "RUN_OR_TARIFF_NOT_FOUND" }, 404));
+        if (!matched) {
+          return Promise.resolve(jsonResponse({ error: "TARIFF_NOT_FOUND" }, 404));
+        }
         activeTariff = matched;
-        return Promise.resolve(jsonResponse({ bill: { tariffId: matched.id } }, 200));
+        return Promise.resolve(
+          jsonResponse(
+            {
+              tariffId: matched.id,
+              tariff: matched,
+              selectedAt: "2026-12-01T12:00:00Z",
+              selectedBy: "admin-1",
+            },
+            200,
+          ),
+        );
       }
       return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
     };
@@ -986,9 +1014,10 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
       "Yeni tarifeler geçmiş bir tarihten itibaren geçerli olacak şekilde oluşturulamaz.",
     );
 
-    // Repeated switching A -> B -> A -> C -> B
+    // Repeated global switching A -> B -> A -> C -> B
     for (const nextId of [tariffB.id, defaultTariff.id, tariffC.id, tariffB.id]) {
-      expect(await controller.calculateRunBill(nextId)).toBe(true);
+      expect(await controller.activateTariff(nextId)).toBe(true);
+      expect(controller.getSnapshot().activeTariffId).toBe(nextId);
       expect(controller.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(nextId);
     }
 
@@ -998,6 +1027,7 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
     const editModeHtml = renderToStaticMarkup(createElement(App, { controller }));
     expect(editModeHtml).toContain("Düzenlemeyi Bitir");
     expect(editModeHtml).toContain("Kaldır");
+    expect(editModeHtml).not.toContain("Aktif Tarife Yap");
     expect(editModeHtml).not.toContain("Bu tarife ile fatura hesapla");
 
     // Request delete -> inline confirmation shown, cancel works without DELETE
@@ -1036,6 +1066,7 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
     };
 
     let activeRuns: SimulationRun[] = [run1];
+    let currentActiveTariffId = "00000000-0000-4000-8000-000000000001";
     let return401 = false;
     let return500 = false;
     let runsGetCount = 0;
@@ -1053,14 +1084,46 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
       }
       if (url.endsWith("/api/v1/simulation-runs")) {
         runsGetCount += 1;
-        return Promise.resolve(jsonResponse({ runs: activeRuns }));
+        return Promise.resolve(
+          jsonResponse({ runs: activeRuns, activeTariffId: currentActiveTariffId }),
+        );
       }
       if (url.endsWith("/api/v1/synthetic-scenarios")) {
         return Promise.resolve(jsonResponse({ scenarios: [] }));
       }
       if (url.includes("/api/v1/dashboard")) {
         const targetId = url.includes(run2.run_id) ? run2.run_id : run1.run_id;
-        return Promise.resolve(jsonResponse(makeDashboard(targetId)));
+        return Promise.resolve(
+          jsonResponse({
+            ...makeDashboard(targetId),
+            billing: {
+              excluded_net_export_wh: 0,
+              pricing_mode: "current_demonstration",
+              tariff: {
+                id: currentActiveTariffId,
+                name:
+                  currentActiveTariffId === "00000000-0000-4000-8000-000000000001"
+                    ? "Tarife A"
+                    : "Tarife B",
+                demonstration: true,
+                pricesMicroliraPerKWh: {
+                  t1: 2_500_000,
+                  t2: 3_500_000,
+                  t3: 1_750_000,
+                  distribution: 1_000_000,
+                },
+              },
+              bill: {
+                totalMicrolira:
+                  currentActiveTariffId === "00000000-0000-4000-8000-000000000001"
+                    ? 48_500_000
+                    : 72_000_000,
+                demonstration: true,
+                tariffId: currentActiveTariffId,
+              },
+            },
+          }),
+        );
       }
       if (url.includes("/measurements")) {
         return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
@@ -1087,6 +1150,14 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
     expect(controller.getSnapshot().selectedRunId).toBe(run2.run_id);
     expect(controller.getSnapshot().dashboard?.run?.run_id).toBe(run2.run_id);
 
+    // Admin activates global Tariff B while Viewer stays on run2 -> poll reloads billing cleanly
+    currentActiveTariffId = "00000000-0000-4000-8000-000000000099";
+    expect(await controller.pollViewerActiveRun()).toBe(true);
+    expect(controller.getSnapshot().selectedRunId).toBe(run2.run_id);
+    expect(controller.getSnapshot().activeTariffId).toBe(currentActiveTariffId);
+    expect(controller.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(currentActiveTariffId);
+    expect(controller.getSnapshot().dashboard?.billing?.bill?.totalMicrolira).toBe(72_000_000);
+
     // Transient 500 error preserves Viewer dashboard and session
     return500 = true;
     expect(await controller.pollViewerActiveRun()).toBe(false);
@@ -1101,5 +1172,49 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
     expect(controller.getSnapshot().connected).toBe(false);
     expect(controller.getSnapshot().error).toBe(SESSION_EXPIRED_ERROR_MESSAGE);
     stop();
+  });
+
+  it("displays explicit error banner on billing card when global active tariff is unusable instead of silent fallback", async () => {
+    const fetchMock: typeof fetch = (input) => {
+      const url = requestUrl(input);
+      if (url.endsWith("/api/v1/session")) {
+        return Promise.resolve(jsonResponse(sessionForRole("viewer")));
+      }
+      if (url.endsWith("/api/v1/simulation-runs")) {
+        return Promise.resolve(
+          jsonResponse({
+            runs: [makeRun()],
+            activeTariffId: "00000000-0000-4000-8000-000000000088",
+          }),
+        );
+      }
+      if (url.endsWith("/api/v1/synthetic-scenarios")) {
+        return Promise.resolve(jsonResponse({ scenarios: [] }));
+      }
+      if (url.includes("/api/v1/dashboard")) {
+        return Promise.resolve(
+          jsonResponse({
+            ...makeDashboard(),
+            billing: {
+              excluded_net_export_wh: 0,
+              pricing_mode: "unusable",
+              active_tariff_status: "expired",
+              active_tariff_error:
+                "Aktif tarifenin geçerlilik süresi dolmuştur. Yönetici tarafından yeni bir aktif tarife seçilmelidir.",
+            },
+          }),
+        );
+      }
+      if (url.includes("/measurements")) {
+        return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+      }
+      return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+    };
+
+    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    await controller.connect("viewer-token-valid-1");
+    const html = renderToStaticMarkup(createElement(App, { controller }));
+    expect(html).toContain("Aktif tarife kullanılamıyor:");
+    expect(html).toContain("Aktif tarifenin geçerlilik süresi dolmuştur.");
   });
 });

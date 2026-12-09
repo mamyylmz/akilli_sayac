@@ -24,6 +24,8 @@ import {
 import {
   extractRunMetadataSummary,
   TariffArchivedError,
+  TariffNotFoundError,
+  TariffValidityError,
   type MeterDatabase,
   type SimulationScope,
 } from "./database.js";
@@ -195,7 +197,12 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         generated.metaFileName,
         options.expectedMeterId,
       );
-      const result = options.database.ingestSimulinkPackage(imported, actorId, scope);
+      const result = options.database.ingestSimulinkPackage(
+        imported,
+        actorId,
+        scope,
+        nowProvider(),
+      );
       if (!result.inserted) {
         return {
           statusCode: 409,
@@ -326,7 +333,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       return reply.code(200).send({
         dataStatus: "Simulated",
         trustedPhysicalMeterData: false,
-        ...options.database.dashboard(options.expectedMeterId, query.runId, scope),
+        ...options.database.dashboard(options.expectedMeterId, query.runId, scope, nowProvider()),
       });
     },
   );
@@ -335,6 +342,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     const scope: SimulationScope = request.actor?.role === "viewer" ? "viewer" : "operational";
     return {
       runs: options.database.listSimulationRuns(options.expectedMeterId, scope),
+      activeTariffId: options.database.getGlobalActiveTariffId(),
     };
   });
 
@@ -524,7 +532,12 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
           body.metadataFileName,
           options.expectedMeterId,
         );
-        const result = options.database.ingestSimulinkPackage(imported, request.actor.actorId);
+        const result = options.database.ingestSimulinkPackage(
+          imported,
+          request.actor.actorId,
+          "operational",
+          nowProvider(),
+        );
         if (!result.inserted) {
           return reply.code(409).send({
             error: "RUN_ALREADY_IMPORTED",
@@ -564,7 +577,52 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 
   app.get("/api/v1/tariffs", { preHandler: requirePermission("meter:read") }, () => ({
     tariffs: options.database.listTariffs(),
+    activeTariffId: options.database.getGlobalActiveTariffId(),
   }));
+
+  app.get("/api/v1/tariffs/active", { preHandler: requirePermission("meter:read") }, () =>
+    options.database.getGlobalActiveTariff(nowProvider()),
+  );
+
+  app.post(
+    "/api/v1/tariffs/active",
+    { preHandler: requirePermission("tariff:manage") },
+    (request, reply) => {
+      if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+      const body = z.object({ tariffId: z.string().uuid() }).strict().parse(request.body);
+      try {
+        return reply
+          .code(200)
+          .send(
+            options.database.setGlobalActiveTariff(
+              body.tariffId,
+              request.actor.actorId,
+              nowProvider(),
+            ),
+          );
+      } catch (error) {
+        if (error instanceof TariffNotFoundError) {
+          return reply.code(404).send({
+            error: "TARIFF_NOT_FOUND",
+            message: error.message,
+          });
+        }
+        if (error instanceof TariffArchivedError) {
+          return reply.code(409).send({
+            error: "TARIFF_ARCHIVED",
+            message: error.message,
+          });
+        }
+        if (error instanceof TariffValidityError) {
+          return reply.code(422).send({
+            error: error.code,
+            message: error.message,
+          });
+        }
+        throw error;
+      }
+    },
+  );
 
   app.post(
     "/api/v1/tariffs",
@@ -624,7 +682,6 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         return reply.code(200).send(
           options.database.calculateRunBill(params.runId, body.tariffId, {
             scope: "operational",
-            actorId: request.actor.actorId,
           }),
         );
       } catch (error) {

@@ -953,11 +953,11 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
         expect(res.statusCode).toBe(201);
       }
 
-      // REQ-003: Repeated transitions A -> B -> A -> C -> B on same run
+      // REQ-003: Repeated global active tariff transitions A -> B -> A -> C -> B
       for (const targetTariffId of [tariffBId, DEFAULT_DEMO_TARIFF_ID, tariffCId, tariffBId]) {
         const switchRes = await app.inject({
           method: "POST",
-          url: `/api/v1/simulation-runs/${runId}/bills`,
+          url: "/api/v1/tariffs/active",
           headers: adminHeaders,
           payload: { tariffId: targetTariffId },
         });
@@ -972,6 +972,27 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
         expect(dash.json<{ billing: { bill: { tariffId: string } } }>().billing.bill.tariffId).toBe(
           targetTariffId,
         );
+      }
+
+      // Activating future tariff fails with 422 TARIFF_NOT_YET_ACTIVE and preserves tariffBId
+      const invalidActivate = await app.inject({
+        method: "POST",
+        url: "/api/v1/tariffs/active",
+        headers: adminHeaders,
+        payload: { tariffId: futureTariffId },
+      });
+      expect(invalidActivate.statusCode).toBe(422);
+      expect(invalidActivate.json()).toMatchObject({ error: "TARIFF_NOT_YET_ACTIVE" });
+
+      // Historical billing snapshots via POST /bills preserve existing snapshots and never alter global active tariff
+      for (const snapTariffId of [tariffBId, DEFAULT_DEMO_TARIFF_ID, tariffCId, tariffBId]) {
+        const billRes = await app.inject({
+          method: "POST",
+          url: `/api/v1/simulation-runs/${runId}/bills`,
+          headers: adminHeaders,
+          payload: { tariffId: snapTariffId },
+        });
+        expect(billRes.statusCode).toBe(200);
       }
 
       // Exactly 3 billing_snapshots rows exist (no duplicate snapshots created on repeat selection)
@@ -989,7 +1010,7 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
         .get(runId, DEFAULT_DEMO_TARIFF_ID) as Record<string, unknown>;
       expect(defaultSnapshotAfter).toEqual(defaultSnapshotBefore);
 
-      // Failed out-of-period transition preserves previous active tariff (tariffBId)
+      // Failed out-of-period transition preserves previous global active tariff (tariffBId)
       expect(
         (
           await app.inject({
@@ -1077,7 +1098,7 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
         ).count,
       ).toBe(1);
 
-      // Archived tariff disappears from list and cannot be selected for new billing
+      // Archived tariff disappears from list and cannot be selected for snapshots or global activation
       const listAfterArchive = await app.inject({
         method: "GET",
         url: "/api/v1/tariffs",
@@ -1098,6 +1119,16 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
           })
         ).statusCode,
       ).toBe(409);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/tariffs/active",
+            headers: adminHeaders,
+            payload: { tariffId: tariffCId },
+          })
+        ).statusCode,
+      ).toBe(409);
 
       // Not found tariff returns 404
       expect(
@@ -1110,7 +1141,7 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
         ).statusCode,
       ).toBe(404);
 
-      // Simulated server restart: reopening the same SQLite DB preserves active billing selection (tariffBId)
+      // Simulated server restart: reopening the same SQLite DB preserves global active tariff (tariffBId)
       const reopenedDb = new MeterDatabase(dbPath);
       openDatabases.push(reopenedDb);
       const reopenedApp = buildApp({
@@ -1122,6 +1153,7 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
         ]),
         expectedMeterId: "SIM-0001",
         hmacKey,
+        now: () => fixedClock,
       });
       openApps.push(reopenedApp);
       const dashAfterRestart = await reopenedApp.inject({
@@ -1135,5 +1167,201 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
     } finally {
       rawDb.close();
     }
+  });
+
+  it("maintains global active tariff across all roles, all 4 scenarios per scope, past simulation dates, and reports expired/unusable tariff explicitly", async () => {
+    let clock = new Date("2026-12-10T12:00:00+03:00");
+    const { app, database, dbPath } = createIsolatedRbacApp({ now: () => clock });
+
+    // Create Tariff B (higher unit prices, valid 2026-12-10 -> 2026-12-20)
+    const tariffBId = randomUUID();
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/tariffs",
+          headers: adminHeaders,
+          payload: {
+            id: tariffBId,
+            name: "Global Aralık Tarife B",
+            currency: "TRY",
+            validFrom: "2026-12-10T00:00:00+03:00",
+            validUntil: "2026-12-20T00:00:00+03:00",
+            demonstration: true,
+            pricesMicroliraPerKWh: {
+              t1: 5_000_000,
+              t2: 6_500_000,
+              t3: 3_000_000,
+              distribution: 1_200_000,
+            },
+            taxes: [{ code: "KDV", rateBasisPoints: 2_000 }],
+          },
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    // Criterion 7: Viewer and Operator cannot activate global tariff
+    for (const headers of [viewerHeaders, operatorHeaders]) {
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/v1/tariffs/active",
+            headers,
+            payload: { tariffId: tariffBId },
+          })
+        ).statusCode,
+      ).toBe(403);
+    }
+    expect(database.getGlobalActiveTariffId()).toBe(DEFAULT_DEMO_TARIFF_ID);
+
+    // Admin activates Tariff B
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/tariffs/active",
+          headers: adminHeaders,
+          payload: { tariffId: tariffBId },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    // Criterion 2 & 3 & 4: Run all 4 scenarios in Operational AND Viewer scopes -> Tariff B remains active for every role & scenario
+    const scenarios = [
+      "demonstration",
+      "normal_day",
+      "overload_protection",
+      "grid_outage_voltage",
+    ] as const;
+
+    const opTotals: number[] = [];
+    for (const scenario of scenarios) {
+      const opRun = await app.inject({
+        method: "POST",
+        url: "/api/v1/synthetic-runs",
+        headers: operatorHeaders,
+        payload: { scenario, day: "2026-12-10" },
+      });
+      expect(opRun.statusCode).toBe(201);
+
+      const opDash = await app.inject({
+        method: "GET",
+        url: "/api/v1/dashboard",
+        headers: operatorHeaders,
+      });
+      const adminDash = await app.inject({
+        method: "GET",
+        url: "/api/v1/dashboard",
+        headers: adminHeaders,
+      });
+      const opBilling = opDash.json<{
+        billing: { bill: { tariffId: string; totalMicrolira: number } };
+      }>().billing;
+      const adminBilling = adminDash.json<{
+        billing: { bill: { tariffId: string; totalMicrolira: number } };
+      }>().billing;
+      expect(opBilling.bill.tariffId).toBe(tariffBId);
+      expect(adminBilling.bill.tariffId).toBe(tariffBId);
+      expect(opBilling.bill.totalMicrolira).toBe(adminBilling.bill.totalMicrolira);
+      opTotals.push(opBilling.bill.totalMicrolira);
+    }
+    // Distinct consumption profiles yield distinct calculated totals under Tariff B
+    expect(new Set(opTotals).size).toBeGreaterThan(1);
+
+    for (const scenario of scenarios) {
+      const viewerRun = await app.inject({
+        method: "POST",
+        url: "/api/v1/viewer/simulation-runs",
+        headers: adminHeaders,
+        payload: { scenario, day: "2026-12-10" },
+      });
+      expect(viewerRun.statusCode).toBe(201);
+
+      const viewerDash = await app.inject({
+        method: "GET",
+        url: "/api/v1/dashboard",
+        headers: viewerHeaders,
+      });
+      expect(
+        viewerDash.json<{ billing: { bill: { tariffId: string; totalMicrolira: number } } }>()
+          .billing.bill.tariffId,
+      ).toBe(tariffBId);
+    }
+
+    // Criterion 9: Past simulation date (2026-11-22) is priced cleanly under current Tariff B without fallback
+    const pastSimRun = await app.inject({
+      method: "POST",
+      url: "/api/v1/synthetic-runs",
+      headers: operatorHeaders,
+      payload: { scenario: "normal_day", day: "2026-11-22" },
+    });
+    expect(pastSimRun.statusCode).toBe(201);
+    const pastDash = await app.inject({
+      method: "GET",
+      url: "/api/v1/dashboard",
+      headers: operatorHeaders,
+    });
+    expect(pastDash.statusCode).toBe(200);
+    expect(
+      pastDash.json<{
+        billing: {
+          pricing_mode: string;
+          simulation_day: string;
+          bill: { tariffId: string; totalMicrolira: number };
+        };
+      }>().billing,
+    ).toMatchObject({
+      pricing_mode: "current_demonstration",
+      simulation_day: "2026-11-22",
+      bill: { tariffId: tariffBId },
+    });
+
+    // Criterion 6: Restart persistence
+    const restartedDb = new MeterDatabase(dbPath);
+    openDatabases.push(restartedDb);
+    expect(restartedDb.getGlobalActiveTariffId()).toBe(tariffBId);
+
+    // Criterion 8 & 9: Once Tariff B expires (clock >= 2026-12-20), dashboard exposes explicit unusable state
+    // (no silent fallback to DEFAULT_DEMO_TARIFF_ID), and expired tariff cannot be activated
+    clock = new Date("2026-12-21T12:00:00+03:00");
+    const expiredDash = await app.inject({
+      method: "GET",
+      url: "/api/v1/dashboard",
+      headers: viewerHeaders,
+    });
+    expect(expiredDash.statusCode).toBe(200);
+    const expiredBilling = expiredDash.json<{
+      billing: {
+        pricing_mode: string;
+        active_tariff_status: string;
+        active_tariff_error: string;
+        bill?: unknown;
+      };
+    }>().billing;
+    expect(expiredBilling.pricing_mode).toBe("unusable");
+    expect(expiredBilling.active_tariff_status).toBe("expired");
+    expect(expiredBilling.active_tariff_error).toBeTruthy();
+    expect(expiredBilling.bill).toBeUndefined();
+
+    // Reset back to DEFAULT_DEMO_TARIFF_ID works cleanly, and re-activating expired Tariff B fails with 422 TARIFF_EXPIRED
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/tariffs/active",
+          headers: adminHeaders,
+          payload: { tariffId: DEFAULT_DEMO_TARIFF_ID },
+        })
+      ).statusCode,
+    ).toBe(200);
+    const reactivateExpired = await app.inject({
+      method: "POST",
+      url: "/api/v1/tariffs/active",
+      headers: adminHeaders,
+      payload: { tariffId: tariffBId },
+    });
+    expect(reactivateExpired.statusCode).toBe(422);
+    expect(reactivateExpired.json()).toMatchObject({ error: "TARIFF_EXPIRED" });
   });
 });

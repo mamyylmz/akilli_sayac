@@ -175,6 +175,33 @@ export class TariffArchivedError extends Error {
   }
 }
 
+export class TariffNotFoundError extends Error {
+  constructor(message = "Tariff was not found") {
+    super(message);
+    this.name = "TariffNotFoundError";
+  }
+}
+
+export class TariffValidityError extends RangeError {
+  constructor(
+    readonly code: "TARIFF_NOT_YET_ACTIVE" | "TARIFF_EXPIRED",
+    message: string,
+  ) {
+    super(message);
+    this.name = "TariffValidityError";
+  }
+}
+
+export interface GlobalActiveTariffInfo {
+  tariffId: string;
+  tariff: TariffConfig;
+  selectedAt: string;
+  selectedBy: string;
+  usable: boolean;
+  status: "active" | "archived" | "not_yet_active" | "expired";
+  reason?: string | undefined;
+}
+
 export type DeleteTariffResult =
   | { status: "deleted" | "archived"; tariffId: string; name: string }
   | { status: "not_found" }
@@ -414,13 +441,11 @@ export class MeterDatabase {
         PRIMARY KEY (run_id, tariff_id)
       );
 
-      CREATE TABLE IF NOT EXISTS run_billing_selections (
-        scope TEXT NOT NULL CHECK (scope IN ('operational', 'viewer')),
-        run_id TEXT NOT NULL REFERENCES simulation_runs(run_id) ON DELETE CASCADE,
+      CREATE TABLE IF NOT EXISTS global_active_tariff (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         tariff_id TEXT NOT NULL REFERENCES tariff_configs(id),
         selected_at TEXT NOT NULL,
-        selected_by TEXT NOT NULL,
-        PRIMARY KEY (scope, run_id)
+        selected_by TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS audit_events (
@@ -496,30 +521,45 @@ export class MeterDatabase {
       }
     }
 
-    this.#database.exec(`
-      INSERT OR IGNORE INTO run_billing_selections (scope, run_id, tariff_id, selected_at, selected_by)
-      SELECT r.scope, b.run_id, b.tariff_id, b.calculated_at, 'migration'
-      FROM billing_snapshots b
-      JOIN simulation_runs r ON r.run_id = b.run_id
-      WHERE b.calculated_at = (
-        SELECT MAX(b2.calculated_at)
-        FROM billing_snapshots b2
-        WHERE b2.run_id = b.run_id
-      );
-
-      INSERT OR IGNORE INTO run_billing_selections (scope, run_id, tariff_id, selected_at, selected_by)
-      SELECT 'viewer', a.viewer_run_id, b.tariff_id, b.calculated_at, 'migration'
-      FROM active_simulation_runs a
-      JOIN billing_snapshots b ON b.run_id = a.viewer_run_id
-      WHERE a.viewer_run_id IS NOT NULL
-        AND b.calculated_at = (
-          SELECT MAX(b2.calculated_at)
-          FROM billing_snapshots b2
-          WHERE b2.run_id = a.viewer_run_id
-        );
-    `);
-
     this.saveTariff(DEFAULT_DEMO_TARIFF);
+
+    const existingGlobalTariff = this.#database
+      .prepare("SELECT tariff_id FROM global_active_tariff WHERE singleton = 1")
+      .get() as { tariff_id: string } | undefined;
+
+    if (!existingGlobalTariff) {
+      let initialTariffId = DEFAULT_DEMO_TARIFF_ID;
+      const legacySelectionsTable = this.#database
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'run_billing_selections'",
+        )
+        .get();
+      if (legacySelectionsTable) {
+        const opSelection = this.#database
+          .prepare(
+            `SELECT s.tariff_id
+             FROM run_billing_selections s
+             JOIN tariff_configs t ON t.id = s.tariff_id
+             LEFT JOIN active_simulation_runs a ON a.run_id = s.run_id
+             WHERE t.archived = 0
+             ORDER BY CASE WHEN s.scope = 'operational' AND a.run_id IS NOT NULL THEN 0 ELSE 1 END,
+                      s.selected_at DESC
+             LIMIT 1`,
+          )
+          .get() as { tariff_id: string } | undefined;
+        if (opSelection?.tariff_id) {
+          initialTariffId = opSelection.tariff_id;
+        }
+      }
+      this.#database
+        .prepare(
+          `INSERT OR IGNORE INTO global_active_tariff (singleton, tariff_id, selected_at, selected_by)
+           VALUES (1, ?, ?, 'migration')`,
+        )
+        .run(initialTariffId, new Date().toISOString());
+    }
+
+    this.#database.exec("DROP TABLE IF EXISTS run_billing_selections;");
   }
 
   ensureMeter(meterId: string, now = new Date().toISOString()): void {
@@ -683,6 +723,7 @@ export class MeterDatabase {
     imported: SimulinkImportPackage,
     actorId: string,
     scope: SimulationScope = "operational",
+    now: Date = new Date(),
   ): SimulationImportResult {
     const { metadata } = imported;
     const existing = this.#database
@@ -867,7 +908,25 @@ export class MeterDatabase {
       this.#database.exec("ROLLBACK");
       throw error;
     }
-    this.calculateRunBill(metadata.run_id, DEFAULT_DEMO_TARIFF_ID, { scope, actorId });
+    const activeTariff = this.getGlobalActiveTariff(now);
+    if (activeTariff.usable) {
+      const runPeriodStart = `${metadata.gun}T00:00:00+03:00`;
+      const runPeriodMs = Date.parse(runPeriodStart);
+      const validFromMs = Date.parse(activeTariff.tariff.validFrom);
+      const validUntilMs = activeTariff.tariff.validUntil
+        ? Date.parse(activeTariff.tariff.validUntil)
+        : undefined;
+      const effectivePeriodStart =
+        runPeriodMs >= validFromMs && (validUntilMs === undefined || runPeriodMs < validUntilMs)
+          ? runPeriodStart
+          : now.toISOString();
+      this.#persistBillSnapshotIfMissing(
+        metadata.run_id,
+        activeTariff.tariff,
+        effectivePeriodStart,
+        now.toISOString(),
+      );
+    }
     return {
       inserted: true,
       runId: metadata.run_id,
@@ -1048,6 +1107,166 @@ export class MeterDatabase {
     return rows.map((row) => tariffConfigSchema.parse(JSON.parse(row.config_json) as unknown));
   }
 
+  getGlobalActiveTariffId(): string {
+    const row = this.#database
+      .prepare("SELECT tariff_id FROM global_active_tariff WHERE singleton = 1")
+      .get() as { tariff_id: string } | undefined;
+    return row?.tariff_id ?? DEFAULT_DEMO_TARIFF_ID;
+  }
+
+  getGlobalActiveTariff(now: Date = new Date()): GlobalActiveTariffInfo {
+    const row = this.#database
+      .prepare(
+        `SELECT g.tariff_id, g.selected_at, g.selected_by, t.archived, t.config_json
+         FROM global_active_tariff g
+         JOIN tariff_configs t ON t.id = g.tariff_id
+         WHERE g.singleton = 1`,
+      )
+      .get() as
+      | {
+          tariff_id: string;
+          selected_at: string;
+          selected_by: string;
+          archived: number;
+          config_json: string;
+        }
+      | undefined;
+
+    if (!row) {
+      return {
+        tariffId: DEFAULT_DEMO_TARIFF_ID,
+        tariff: DEFAULT_DEMO_TARIFF,
+        selectedAt: now.toISOString(),
+        selectedBy: "system",
+        usable: true,
+        status: "active",
+      };
+    }
+
+    const tariff = tariffConfigSchema.parse(JSON.parse(row.config_json) as unknown);
+    const nowMs = now.getTime();
+    const validFromMs = Date.parse(tariff.validFrom);
+    const validUntilMs = tariff.validUntil ? Date.parse(tariff.validUntil) : undefined;
+
+    if (row.archived === 1) {
+      return {
+        tariffId: row.tariff_id,
+        tariff,
+        selectedAt: row.selected_at,
+        selectedBy: row.selected_by,
+        usable: false,
+        status: "archived",
+        reason:
+          "Aktif tarife arşivlenmiş durumda. Faturalandırma için yönetici tarafından geçerli bir tarife seçilmelidir.",
+      };
+    }
+
+    if (nowMs < validFromMs) {
+      return {
+        tariffId: row.tariff_id,
+        tariff,
+        selectedAt: row.selected_at,
+        selectedBy: row.selected_by,
+        usable: false,
+        status: "not_yet_active",
+        reason:
+          "Aktif tarifenin yürürlük başlangıç tarihi henüz gelmedi. Yönetici tarafından geçerli bir aktif tarife seçilmelidir.",
+      };
+    }
+
+    if (validUntilMs !== undefined && nowMs >= validUntilMs) {
+      return {
+        tariffId: row.tariff_id,
+        tariff,
+        selectedAt: row.selected_at,
+        selectedBy: row.selected_by,
+        usable: false,
+        status: "expired",
+        reason:
+          "Aktif tarifenin geçerlilik süresi dolmuştur. Yönetici tarafından yeni bir aktif tarife seçilmelidir.",
+      };
+    }
+
+    return {
+      tariffId: row.tariff_id,
+      tariff,
+      selectedAt: row.selected_at,
+      selectedBy: row.selected_by,
+      usable: true,
+      status: "active",
+    };
+  }
+
+  setGlobalActiveTariff(
+    tariffId: string,
+    actorId: string,
+    now: Date = new Date(),
+  ): { tariffId: string; tariff: TariffConfig; selectedAt: string; selectedBy: string } {
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      const target = this.#database
+        .prepare("SELECT config_json, archived FROM tariff_configs WHERE id = ?")
+        .get(tariffId) as { config_json: string; archived: number } | undefined;
+      if (!target) {
+        this.#database.exec("ROLLBACK");
+        throw new TariffNotFoundError("Tarife bulunamadı.");
+      }
+      if (target.archived === 1) {
+        this.#database.exec("ROLLBACK");
+        throw new TariffArchivedError("Arşivlenmiş tarife aktif tarife olarak seçilemez.");
+      }
+
+      const tariff = tariffConfigSchema.parse(JSON.parse(target.config_json) as unknown);
+      const nowMs = now.getTime();
+      const validFromMs = Date.parse(tariff.validFrom);
+      const validUntilMs = tariff.validUntil ? Date.parse(tariff.validUntil) : undefined;
+
+      if (nowMs < validFromMs) {
+        this.#database.exec("ROLLBACK");
+        throw new TariffValidityError(
+          "TARIFF_NOT_YET_ACTIVE",
+          "Gelecekte yürürlüğe girecek tarife henüz aktif hale getirilemez.",
+        );
+      }
+      if (validUntilMs !== undefined && nowMs >= validUntilMs) {
+        this.#database.exec("ROLLBACK");
+        throw new TariffValidityError(
+          "TARIFF_EXPIRED",
+          "Geçerlilik süresi dolmuş tarife aktif hale getirilemez.",
+        );
+      }
+
+      const previous = this.#database
+        .prepare("SELECT tariff_id FROM global_active_tariff WHERE singleton = 1")
+        .get() as { tariff_id: string } | undefined;
+      const nowIso = now.toISOString();
+
+      this.#database
+        .prepare(
+          `INSERT INTO global_active_tariff (singleton, tariff_id, selected_at, selected_by)
+           VALUES (1, ?, ?, ?)
+           ON CONFLICT(singleton) DO UPDATE SET
+             tariff_id = excluded.tariff_id,
+             selected_at = excluded.selected_at,
+             selected_by = excluded.selected_by`,
+        )
+        .run(tariffId, nowIso, actorId);
+
+      this.#insertAudit(null, actorId, "tariff.active.changed", nowIso, {
+        tariffId,
+        name: tariff.name,
+        previousTariffId: previous?.tariff_id ?? null,
+      });
+      this.#database.exec("COMMIT");
+      return { tariffId, tariff, selectedAt: nowIso, selectedBy: actorId };
+    } catch (error) {
+      if (this.#database.isTransaction) {
+        this.#database.exec("ROLLBACK");
+      }
+      throw error;
+    }
+  }
+
   deleteOrArchiveTariff(tariffId: string, actorId: string): DeleteTariffResult {
     this.#database.exec("BEGIN IMMEDIATE");
     try {
@@ -1068,23 +1287,15 @@ export class MeterDatabase {
         };
       }
 
-      const activeSelection = this.#database
-        .prepare(
-          `SELECT 1 FROM active_simulation_runs a
-           JOIN run_billing_selections s
-             ON (s.scope = 'operational' AND s.run_id = a.run_id)
-             OR (s.scope = 'viewer' AND s.run_id = a.viewer_run_id)
-           WHERE s.tariff_id = ?
-           LIMIT 1`,
-        )
+      const activeGlobal = this.#database
+        .prepare("SELECT 1 FROM global_active_tariff WHERE singleton = 1 AND tariff_id = ? LIMIT 1")
         .get(tariffId);
-      if (activeSelection) {
+      if (activeGlobal) {
         this.#database.exec("ROLLBACK");
         return {
           status: "protected",
           code: "TARIFF_IN_ACTIVE_USE",
-          message:
-            "Aktif simülasyon faturasında kullanılan tarife kaldırılamaz. Önce başka bir tarife seçin.",
+          message: "Ortak aktif tarife kaldırılamaz. Önce başka bir geçerli tarifeyi aktif yapın.",
         };
       }
 
@@ -1103,12 +1314,9 @@ export class MeterDatabase {
       const referencedSnapshot = this.#database
         .prepare("SELECT 1 FROM billing_snapshots WHERE tariff_id = ? LIMIT 1")
         .get(tariffId);
-      const referencedSelection = this.#database
-        .prepare("SELECT 1 FROM run_billing_selections WHERE tariff_id = ? LIMIT 1")
-        .get(tariffId);
 
       const now = new Date().toISOString();
-      if (referencedSnapshot || referencedSelection) {
+      if (referencedSnapshot) {
         this.#database.prepare("UPDATE tariff_configs SET archived = 1 WHERE id = ?").run(tariffId);
         this.#insertAudit(null, actorId, "tariff.archived", now, {
           tariffId,
@@ -1131,51 +1339,27 @@ export class MeterDatabase {
     }
   }
 
-  calculateRunBill(
+  #persistBillSnapshotIfMissing(
     runId: string,
-    tariffId: string,
-    options: { scope?: SimulationScope; actorId?: string } = {},
+    tariff: TariffConfig,
+    periodStartedAt: string,
+    calculatedAt: string,
   ): Record<string, unknown> {
-    const scope: SimulationScope = options.scope ?? "operational";
-    const actorId = options.actorId ?? "system";
     const run = this.#database
       .prepare(
-        `SELECT r.day, r.scope, e.t1_kwh, e.t2_kwh, e.t3_kwh
+        `SELECT e.t1_kwh, e.t2_kwh, e.t3_kwh
          FROM simulation_runs r JOIN simulation_run_energy e ON e.run_id = r.run_id
          WHERE r.run_id = ?`,
       )
-      .get(runId) as
-      | { day: string; scope: SimulationScope; t1_kwh: number; t2_kwh: number; t3_kwh: number }
-      | undefined;
-    const tariffRow = this.#database
-      .prepare("SELECT config_json, archived FROM tariff_configs WHERE id = ?")
-      .get(tariffId) as { config_json: string; archived: number } | undefined;
-    if (!run || !tariffRow || (scope === "operational" && run.scope !== "operational")) {
-      throw new Error("Run or tariff was not found");
-    }
-    if (tariffRow.archived === 1) {
-      throw new TariffArchivedError("Arşivlenmiş tarife yeni fatura seçiminde kullanılamaz");
-    }
+      .get(runId) as { t1_kwh: number; t2_kwh: number; t3_kwh: number } | undefined;
+    if (!run) throw new Error("Run was not found");
 
-    const tariff = tariffConfigSchema.parse(JSON.parse(tariffRow.config_json) as unknown);
-    const periodStartedAt = `${run.day}T00:00:00+03:00`;
-    const periodMs = Date.parse(periodStartedAt);
-    if (
-      periodMs < Date.parse(tariff.validFrom) ||
-      (tariff.validUntil && periodMs >= Date.parse(tariff.validUntil))
-    ) {
-      throw new RangeError("Tariff is not valid for the billing period");
-    }
-
-    const now = new Date().toISOString();
     this.#database.exec("BEGIN IMMEDIATE");
     try {
       const existing = this.#database
         .prepare("SELECT * FROM billing_snapshots WHERE run_id = ? AND tariff_id = ?")
-        .get(runId, tariffId) as Record<string, unknown> | undefined;
-
+        .get(runId, tariff.id) as Record<string, unknown> | undefined;
       if (existing) {
-        this.#upsertRunBillingSelection(scope, runId, tariffId, now, actorId);
         this.#database.exec("COMMIT");
         return { ...existing, bill: JSON.parse(String(existing.bill_json)) as BillResult };
       }
@@ -1201,8 +1385,8 @@ export class MeterDatabase {
         )
         .run(
           runId,
-          tariffId,
-          now,
+          tariff.id,
+          calculatedAt,
           periodStartedAt,
           billableWh[0] ?? 0,
           billableWh[1] ?? 0,
@@ -1211,12 +1395,11 @@ export class MeterDatabase {
           JSON.stringify(tariff),
           JSON.stringify(bill),
         );
-      this.#upsertRunBillingSelection(scope, runId, tariffId, now, actorId);
       this.#database.exec("COMMIT");
       return {
         run_id: runId,
-        tariff_id: tariffId,
-        calculated_at: now,
+        tariff_id: tariff.id,
+        calculated_at: calculatedAt,
         period_started_at: periodStartedAt,
         t1_wh: billableWh[0] ?? 0,
         t2_wh: billableWh[1] ?? 0,
@@ -1227,28 +1410,54 @@ export class MeterDatabase {
         bill,
       };
     } catch (error) {
-      this.#database.exec("ROLLBACK");
+      if (this.#database.isTransaction) {
+        this.#database.exec("ROLLBACK");
+      }
       throw error;
     }
   }
 
-  #upsertRunBillingSelection(
-    scope: SimulationScope,
+  calculateRunBill(
     runId: string,
     tariffId: string,
-    selectedAt: string,
-    selectedBy: string,
-  ): void {
-    this.#database
+    options: { scope?: SimulationScope } = {},
+  ): Record<string, unknown> {
+    const scope: SimulationScope = options.scope ?? "operational";
+    const run = this.#database
       .prepare(
-        `INSERT INTO run_billing_selections (scope, run_id, tariff_id, selected_at, selected_by)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(scope, run_id) DO UPDATE SET
-           tariff_id = excluded.tariff_id,
-           selected_at = excluded.selected_at,
-           selected_by = excluded.selected_by`,
+        `SELECT r.day, r.scope, e.t1_kwh, e.t2_kwh, e.t3_kwh
+         FROM simulation_runs r JOIN simulation_run_energy e ON e.run_id = r.run_id
+         WHERE r.run_id = ?`,
       )
-      .run(scope, runId, tariffId, selectedAt, selectedBy);
+      .get(runId) as
+      | { day: string; scope: SimulationScope; t1_kwh: number; t2_kwh: number; t3_kwh: number }
+      | undefined;
+    const tariffRow = this.#database
+      .prepare("SELECT config_json, archived FROM tariff_configs WHERE id = ?")
+      .get(tariffId) as { config_json: string; archived: number } | undefined;
+    if (!run || !tariffRow || (scope === "operational" && run.scope !== "operational")) {
+      throw new Error("Run or tariff was not found");
+    }
+    if (tariffRow.archived === 1) {
+      throw new TariffArchivedError("Arşivlenmiş tarife yeni fatura hesaplamasında kullanılamaz");
+    }
+
+    const tariff = tariffConfigSchema.parse(JSON.parse(tariffRow.config_json) as unknown);
+    const periodStartedAt = `${run.day}T00:00:00+03:00`;
+    const periodMs = Date.parse(periodStartedAt);
+    if (
+      periodMs < Date.parse(tariff.validFrom) ||
+      (tariff.validUntil && periodMs >= Date.parse(tariff.validUntil))
+    ) {
+      throw new RangeError("Tariff is not valid for the billing period");
+    }
+
+    return this.#persistBillSnapshotIfMissing(
+      runId,
+      tariff,
+      periodStartedAt,
+      new Date().toISOString(),
+    );
   }
 
   getMeterStatus(meterId: string): MeterStatus | undefined {
@@ -1293,6 +1502,7 @@ export class MeterDatabase {
     meterId: string,
     requestedRunId?: string,
     scope: SimulationScope = "operational",
+    now: Date = new Date(),
   ): DashboardSnapshot {
     const selectedRun = requestedRunId
       ? scope === "viewer"
@@ -1348,21 +1558,15 @@ export class MeterDatabase {
         )
         .all(runId) as Array<Record<string, unknown>>;
 
-      const selectedBilling = this.#database
-        .prepare("SELECT tariff_id FROM run_billing_selections WHERE scope = ? AND run_id = ?")
-        .get(scope, runId) as { tariff_id: string } | undefined;
-      const billingRow = (
-        selectedBilling
-          ? this.#database
-              .prepare("SELECT * FROM billing_snapshots WHERE run_id = ? AND tariff_id = ?")
-              .get(runId, selectedBilling.tariff_id)
-          : this.#database
-              .prepare(
-                `SELECT * FROM billing_snapshots WHERE run_id = ?
-                 ORDER BY calculated_at DESC LIMIT 1`,
-              )
-              .get(runId)
-      ) as Record<string, unknown> | undefined;
+      const rawWh = energy
+        ? [Number(energy.t1_kwh ?? 0), Number(energy.t2_kwh ?? 0), Number(energy.t3_kwh ?? 0)].map(
+            (value) => Math.round(value * 1000),
+          )
+        : [0, 0, 0];
+      const billableWh = rawWh.map((value) => Math.max(0, value));
+      const excludedNetExportWh = rawWh.reduce((sum, value) => sum + Math.max(0, -value), 0);
+      const activeTariff = this.getGlobalActiveTariff(now);
+      const nowIso = now.toISOString();
 
       const meter: MeterRow | undefined =
         scope === "viewer"
@@ -1383,13 +1587,38 @@ export class MeterDatabase {
             : undefined
           : (this.#database.prepare("SELECT * FROM meters WHERE id = ?").get(meterId) as
               MeterRow | undefined);
-      const billing = billingRow
+
+      const billing = activeTariff.usable
         ? {
-            ...billingRow,
-            tariff: JSON.parse(String(billingRow.tariff_config_json)) as unknown,
-            bill: JSON.parse(String(billingRow.bill_json)) as unknown,
+            run_id: runId,
+            tariff_id: activeTariff.tariff.id,
+            calculated_at: nowIso,
+            period_started_at: nowIso,
+            simulation_day: run.day,
+            pricing_mode: "current_demonstration",
+            excluded_net_export_wh: excludedNetExportWh,
+            active_tariff_status: activeTariff.status,
+            tariff: activeTariff.tariff,
+            bill: calculateBill(
+              {
+                t1Wh: billableWh[0] ?? 0,
+                t2Wh: billableWh[1] ?? 0,
+                t3Wh: billableWh[2] ?? 0,
+                periodStartedAt: nowIso,
+              },
+              activeTariff.tariff,
+            ),
           }
-        : undefined;
+        : {
+            run_id: runId,
+            tariff_id: activeTariff.tariff.id,
+            simulation_day: run.day,
+            pricing_mode: "unusable",
+            excluded_net_export_wh: excludedNetExportWh,
+            active_tariff_status: activeTariff.status,
+            active_tariff_error: activeTariff.reason,
+            tariff: activeTariff.tariff,
+          };
       const socRows = this.#database
         .prepare(
           `SELECT minute, valid, state_of_charge

@@ -218,7 +218,8 @@ describe("REQ-005 & REQ-006: Viewer simulation isolation and CLI control", () =>
     });
     expect(opDash.json<{ run: { run_id: string } }>().run.run_id).toBe(adminRunId);
 
-    // 5. D4: Independent billing tariff selections across scopes
+    // 5. D4 + Global Active Tariff: Operator POST /bills preserves snapshot WITHOUT altering global active tariff;
+    // Admin POST /tariffs/active updates billing across BOTH scopes while runs stay isolated
     const customTariffId = randomUUID();
     expect(
       (
@@ -253,6 +254,40 @@ describe("REQ-005 & REQ-006: Viewer simulation isolation and CLI control", () =>
         })
       ).statusCode,
     ).toBe(200);
+    // Operator's POST /bills does not alter global active tariff (still DEFAULT_DEMO_TARIFF_ID)
+    const viewerDashAfterOpSnapshot = await app.inject({
+      method: "GET",
+      url: "/api/v1/dashboard",
+      headers: viewerHeaders,
+    });
+    expect(
+      viewerDashAfterOpSnapshot.json<{ billing: { bill: { tariffId: string } } }>().billing.bill
+        .tariffId,
+    ).toBe(DEFAULT_DEMO_TARIFF_ID);
+
+    // Operator cannot change global active tariff via POST /tariffs/active
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/tariffs/active",
+          headers: operatorHeaders,
+          payload: { tariffId: customTariffId },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // Admin activates customTariffId globally -> both Viewer and Operational see it
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/tariffs/active",
+          headers: adminHeaders,
+          payload: { tariffId: customTariffId },
+        })
+      ).statusCode,
+    ).toBe(200);
     const viewerDashAfterBilling = await app.inject({
       method: "GET",
       url: "/api/v1/dashboard",
@@ -261,7 +296,15 @@ describe("REQ-005 & REQ-006: Viewer simulation isolation and CLI control", () =>
     expect(
       viewerDashAfterBilling.json<{ billing: { bill: { tariffId: string } } }>().billing.bill
         .tariffId,
-    ).toBe(DEFAULT_DEMO_TARIFF_ID);
+    ).toBe(customTariffId);
+    const opDashAfterBilling = await app.inject({
+      method: "GET",
+      url: "/api/v1/dashboard",
+      headers: operatorHeaders,
+    });
+    expect(
+      opDashAfterBilling.json<{ billing: { bill: { tariffId: string } } }>().billing.bill.tariffId,
+    ).toBe(customTariffId);
 
     // 6. D9: Concurrent operational + viewer simulation requests do not interfere
     const [concurrentOp, concurrentViewer] = await Promise.all([
@@ -441,7 +484,7 @@ describe("REQ-005 & REQ-006: Viewer simulation isolation and CLI control", () =>
     });
     expect(viewerDashInit.json<{ run: { run_id: string } }>().run.run_id).toBe(legacyRunId);
 
-    // Operational billing tariff change on shared legacyRunId does NOT leak to Viewer
+    // Historical billing snapshot calculation by Operator does NOT alter global active tariff
     const altTariffId = randomUUID();
     await app.inject({
       method: "POST",
@@ -478,6 +521,27 @@ describe("REQ-005 & REQ-006: Viewer simulation isolation and CLI control", () =>
         .tariffId,
     ).toBe(DEFAULT_DEMO_TARIFF_ID);
 
+    // Admin global activation DOES apply across both Viewer and Operational scopes cleanly
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/tariffs/active",
+          headers: { authorization: `Bearer ${adminToken}` },
+          payload: { tariffId: altTariffId },
+        })
+      ).statusCode,
+    ).toBe(200);
+    const viewerDashAfterGlobal = await app.inject({
+      method: "GET",
+      url: "/api/v1/dashboard",
+      headers: { authorization: `Bearer ${viewerToken}` },
+    });
+    expect(
+      viewerDashAfterGlobal.json<{ billing: { bill: { tariffId: string } } }>().billing.bill
+        .tariffId,
+    ).toBe(altTariffId);
+
     // Subsequent operational run does NOT change Viewer active run
     const newOpRun = await app.inject({
       method: "POST",
@@ -495,7 +559,8 @@ describe("REQ-005 & REQ-006: Viewer simulation isolation and CLI control", () =>
   });
 
   it("E1-E8: exercises Viewer CLI scenarios, run for all 4 scenarios, status, auth/actor/security guards, and failed-run preservation", async () => {
-    const { app, tokens } = createEnv({ withSecondAdmin: true });
+    const fixedClock = new Date("2026-12-10T12:00:00+03:00");
+    const { app, tokens } = createEnv({ withSecondAdmin: true, now: () => fixedClock });
     const fetchAdapter = createAppFetchAdapter(app);
 
     const envSingleAdmin = {
@@ -519,6 +584,42 @@ describe("REQ-005 & REQ-006: Viewer simulation isolation and CLI control", () =>
       payload: { scenario: "normal_day", day: "2026-12-09" },
     });
     const opRunId = opSeed.json<{ runId: string }>().runId;
+
+    // Activate a custom global tariff before running the 4 CLI Viewer scenarios (Criterion 3)
+    const cliTariffId = randomUUID();
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/tariffs",
+          headers: { authorization: `Bearer ${adminToken}` },
+          payload: {
+            id: cliTariffId,
+            name: "CLI İzolasyon Tarife B",
+            currency: "TRY",
+            validFrom: "2026-12-10T00:00:00+03:00",
+            demonstration: true,
+            pricesMicroliraPerKWh: {
+              t1: 3_600_000,
+              t2: 4_800_000,
+              t3: 2_100_000,
+              distribution: 1_050_000,
+            },
+            taxes: [{ code: "KDV", rateBasisPoints: 2_000 }],
+          },
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/v1/tariffs/active",
+          headers: { authorization: `Bearer ${adminToken}` },
+          payload: { tariffId: cliTariffId },
+        })
+      ).statusCode,
+    ).toBe(200);
 
     // E1: scenarios lists all 4 real scenarios without mutating state
     const scenariosRes = await runViewerCli(["scenarios"], {
@@ -574,6 +675,9 @@ describe("REQ-005 & REQ-006: Viewer simulation isolation and CLI control", () =>
       headers: { authorization: `Bearer ${operatorToken}` },
     });
     expect(opDashAfterCli.json<{ run: { run_id: string } }>().run.run_id).toBe(opRunId);
+    expect(
+      opDashAfterCli.json<{ billing: { bill: { tariffId: string } } }>().billing.bill.tariffId,
+    ).toBe(cliTariffId);
 
     // E5 & E6: invalid scenario rejected and preserves both active runs
     const badScenarioRes = await runViewerCli(["run", "nonexistent_scenario"], {
@@ -590,6 +694,9 @@ describe("REQ-005 & REQ-006: Viewer simulation isolation and CLI control", () =>
       headers: { authorization: `Bearer ${viewerToken}` },
     });
     expect(viewerDashStill.json<{ run: { run_id: string } }>().run.run_id).toBe(latestViewerRunId);
+    expect(
+      viewerDashStill.json<{ billing: { bill: { tariffId: string } } }>().billing.bill.tariffId,
+    ).toBe(cliTariffId);
 
     // Security & ambiguity checks: multiple admins require explicit actor selection; --token rejected; loopback enforced
     const ambiguousAdmin = await runViewerCli(["status"], {

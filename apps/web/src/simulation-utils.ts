@@ -415,6 +415,14 @@ export function formatApiErrorMessage(status: number, code?: string, message?: s
       message ?? "Yeni tarifeler geçmiş bir tarihten itibaren geçerli olacak şekilde oluşturulamaz."
     );
   }
+  if (status === 422 && code === "TARIFF_NOT_YET_ACTIVE") {
+    return (
+      message ?? "Bu tarife henüz yürürlüğe girmedi; geçerlilik başlangıcından önce aktif edilemez."
+    );
+  }
+  if (status === 422 && code === "TARIFF_EXPIRED") {
+    return message ?? "Bu tarife geçerlilik süresini tamamlamış; aktif edilemez.";
+  }
   if (status === 422 && code === "TARIFF_NOT_VALID_FOR_PERIOD") {
     return "Seçilen tarife bu simülasyon çalıştırmasının tarih aralığı için geçerli değil.";
   }

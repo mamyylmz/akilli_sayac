@@ -242,6 +242,7 @@ export class HanSessionController {
   #viewerPollTimer: ReturnType<typeof setTimeout> | null = null;
   #viewerPollGeneration = 0;
   #viewerPollFailures = 0;
+  #pollRequestId = 0;
   #state: HanSessionState = createInitialState();
 
   constructor(options: HanSessionControllerOptions = {}) {
@@ -316,7 +317,7 @@ export class HanSessionController {
       this.#sessionEpoch += 1;
       this.#loadRunAttempt += 1;
       this.#loadTariffsAttempt += 1;
-      this.stopViewerPolling();
+      this.stopSessionPolling();
       this.#abortActiveSessionRequests();
 
       this.#updateState({
@@ -387,7 +388,7 @@ export class HanSessionController {
     this.#connectAttempt += 1;
     this.#loadRunAttempt += 1;
     this.#loadTariffsAttempt += 1;
-    this.stopViewerPolling();
+    this.stopSessionPolling();
     this.#connectController?.abort();
     this.#connectController = null;
     this.#abortActiveSessionRequests();
@@ -989,23 +990,24 @@ export class HanSessionController {
   }
 
   /**
-   * Low-cost controlled background synchronization for Viewer scope.
-   * Checks whether the active Viewer simulation run or global active tariff changed
-   * and atomically reloads dashboard + measurements only when a change is detected.
+   * Low-cost controlled background synchronization for all connected roles.
+   * - Checks `/api/v1/simulation-runs` (read-only) for global `activeTariffId` changes across
+   *   Viewer, Operator, and Admin, and for Viewer active run updates.
+   * - Preserves Operator/Admin inspected `selectedRunId`, `series`, and `eventPage`.
+   * - Avoids reloading dashboard/measurements when neither active tariff nor Viewer run changed.
    */
-  async pollViewerActiveRun(): Promise<boolean> {
+  async pollSessionUpdates(): Promise<boolean> {
     const activeToken = this.#state.token;
-    if (
-      !this.#state.connected ||
-      !activeToken ||
-      this.#state.session?.role !== "viewer" ||
-      this.#viewerPollInFlight
-    ) {
+    const activeRole = this.#state.session?.role;
+    if (!this.#state.connected || !activeToken || !activeRole || this.#viewerPollInFlight) {
       return false;
     }
 
     const epoch = this.#sessionEpoch;
+    const pollRequestId = ++this.#pollRequestId;
     const resolution = this.#state.bucketMinutes;
+    const capturedSelectedRunId = this.#state.selectedRunId;
+    const capturedActiveTariffId = this.#state.activeTariffId;
     const { signal, release } = this.#createSessionSignal();
     this.#viewerPollInFlight = true;
 
@@ -1014,60 +1016,161 @@ export class HanSessionController {
         runs: SimulationRun[];
         activeTariffId?: string;
       }>("/api/v1/simulation-runs", activeToken, { signal });
-      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
-
-      const target = runsResponse.runs.find((run) => run.active === 1) ?? runsResponse.runs[0];
-      const targetRunId = target?.run_id ?? "";
-      const nextActiveTariffId = runsResponse.activeTariffId;
-      const tariffChanged =
-        nextActiveTariffId !== undefined && nextActiveTariffId !== this.#state.activeTariffId;
-
       if (
-        targetRunId === this.#state.selectedRunId &&
-        (!targetRunId || this.#state.dashboard?.run?.run_id === targetRunId) &&
-        !tariffChanged
+        signal.aborted ||
+        epoch !== this.#sessionEpoch ||
+        this.#state.session?.role !== activeRole
       ) {
-        this.#viewerPollFailures = 0;
-        return true;
+        return false;
       }
 
-      if (!target) {
+      const nextActiveTariffId = runsResponse.activeTariffId;
+      const tariffChanged =
+        nextActiveTariffId !== undefined && nextActiveTariffId !== capturedActiveTariffId;
+
+      if (activeRole === "viewer") {
+        const target = runsResponse.runs.find((run) => run.active === 1) ?? runsResponse.runs[0];
+        const targetRunId = target?.run_id ?? "";
+        const runChanged =
+          targetRunId !== this.#state.selectedRunId ||
+          (targetRunId !== "" && this.#state.dashboard?.run?.run_id !== targetRunId);
+
+        if (!runChanged && !tariffChanged) {
+          this.#viewerPollFailures = 0;
+          return true;
+        }
+
+        if (!target) {
+          this.#viewerPollFailures = 0;
+          if (tariffChanged) {
+            const snapshot = await this.#requestJson<DashboardResponse>(
+              "/api/v1/dashboard",
+              activeToken,
+              { signal },
+            );
+            if (
+              signal.aborted ||
+              epoch !== this.#sessionEpoch ||
+              this.#state.session?.role !== activeRole
+            ) {
+              return false;
+            }
+            this.#updateState({
+              runs: runsResponse.runs,
+              selectedRunId: "",
+              dashboard: snapshot,
+              series: [],
+              activeTariffId: nextActiveTariffId ?? this.#state.activeTariffId,
+            });
+            return true;
+          }
+          this.#updateState({
+            runs: runsResponse.runs,
+            selectedRunId: "",
+            series: [],
+            activeTariffId: nextActiveTariffId ?? this.#state.activeTariffId,
+          });
+          return true;
+        }
+
+        if (!runChanged && tariffChanged) {
+          const snapshot = await this.#requestJson<DashboardResponse>(
+            `/api/v1/dashboard?runId=${encodeURIComponent(target.run_id)}`,
+            activeToken,
+            { signal },
+          );
+          if (
+            signal.aborted ||
+            epoch !== this.#sessionEpoch ||
+            this.#state.session?.role !== activeRole
+          ) {
+            return false;
+          }
+          this.#viewerPollFailures = 0;
+          this.#updateState({
+            runs: runsResponse.runs,
+            dashboard: snapshot,
+            activeTariffId:
+              nextActiveTariffId ??
+              snapshot.billing?.tariff?.id ??
+              snapshot.billing?.bill?.tariffId ??
+              this.#state.activeTariffId,
+            error: undefined,
+          });
+          return true;
+        }
+
+        const [snapshot, timeline] = await Promise.all([
+          this.#requestJson<DashboardResponse>(
+            `/api/v1/dashboard?runId=${encodeURIComponent(target.run_id)}`,
+            activeToken,
+            { signal },
+          ),
+          this.#requestJson<{ measurements: SeriesPoint[] }>(
+            `/api/v1/simulation-runs/${encodeURIComponent(target.run_id)}/measurements?bucketMinutes=${resolution}`,
+            activeToken,
+            { signal },
+          ),
+        ]);
+        if (
+          signal.aborted ||
+          epoch !== this.#sessionEpoch ||
+          this.#state.session?.role !== activeRole
+        ) {
+          return false;
+        }
+
         this.#viewerPollFailures = 0;
         this.#updateState({
           runs: runsResponse.runs,
-          selectedRunId: "",
-          series: [],
-          activeTariffId: nextActiveTariffId ?? this.#state.activeTariffId,
+          selectedRunId: target.run_id,
+          dashboard: snapshot,
+          series: timeline.measurements,
+          activeTariffId:
+            nextActiveTariffId ??
+            snapshot.billing?.tariff?.id ??
+            snapshot.billing?.bill?.tariffId ??
+            this.#state.activeTariffId,
+          eventPage: 1,
+          error: undefined,
         });
         return true;
       }
 
-      const [snapshot, timeline] = await Promise.all([
-        this.#requestJson<DashboardResponse>(
-          `/api/v1/dashboard?runId=${encodeURIComponent(target.run_id)}`,
-          activeToken,
-          { signal },
-        ),
-        this.#requestJson<{ measurements: SeriesPoint[] }>(
-          `/api/v1/simulation-runs/${encodeURIComponent(target.run_id)}/measurements?bucketMinutes=${resolution}`,
-          activeToken,
-          { signal },
-        ),
-      ]);
-      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+      // Operator & Admin: synchronize global active tariff changes while preserving inspected runId
+      if (!tariffChanged) {
+        this.#viewerPollFailures = 0;
+        return true;
+      }
+
+      if (this.#state.selectedRunId !== capturedSelectedRunId) {
+        this.#viewerPollFailures = 0;
+        return false;
+      }
+
+      const dashboardUrl = capturedSelectedRunId
+        ? `/api/v1/dashboard?runId=${encodeURIComponent(capturedSelectedRunId)}`
+        : "/api/v1/dashboard";
+      const snapshot = await this.#requestJson<DashboardResponse>(dashboardUrl, activeToken, {
+        signal,
+      });
+      if (
+        signal.aborted ||
+        epoch !== this.#sessionEpoch ||
+        this.#state.session?.role !== activeRole ||
+        this.#state.selectedRunId !== capturedSelectedRunId
+      ) {
+        return false;
+      }
 
       this.#viewerPollFailures = 0;
       this.#updateState({
-        runs: runsResponse.runs,
-        selectedRunId: target.run_id,
         dashboard: snapshot,
-        series: timeline.measurements,
         activeTariffId:
           nextActiveTariffId ??
           snapshot.billing?.tariff?.id ??
           snapshot.billing?.bill?.tariffId ??
           this.#state.activeTariffId,
-        eventPage: 1,
         error: undefined,
       });
       return true;
@@ -1080,32 +1183,47 @@ export class HanSessionController {
       this.#viewerPollFailures = Math.min(4, this.#viewerPollFailures + 1);
       return false;
     } finally {
-      this.#viewerPollInFlight = false;
+      if (this.#pollRequestId === pollRequestId) {
+        this.#viewerPollInFlight = false;
+      }
       release();
     }
   }
 
-  startViewerPolling(intervalMs = 2500): () => void {
-    this.stopViewerPolling();
-    if (!this.#state.connected || this.#state.session?.role !== "viewer") {
+  async pollViewerActiveRun(): Promise<boolean> {
+    return this.pollSessionUpdates();
+  }
+
+  startSessionPolling(intervalMs = 2500): () => void {
+    this.stopSessionPolling();
+    const expectedRole = this.#state.session?.role;
+    if (!this.#state.connected || !expectedRole) {
       return () => undefined;
     }
 
     const generation = ++this.#viewerPollGeneration;
+    const epoch = this.#sessionEpoch;
     const baseDelay = Math.max(1000, intervalMs);
 
     const scheduleNext = () => {
       if (
         generation !== this.#viewerPollGeneration ||
+        epoch !== this.#sessionEpoch ||
         !this.#state.connected ||
-        this.#state.session?.role !== "viewer"
+        this.#state.session?.role !== expectedRole
       ) {
         return;
       }
       const delay = Math.min(30_000, baseDelay * 2 ** this.#viewerPollFailures);
       this.#viewerPollTimer = setTimeout(() => {
-        if (generation !== this.#viewerPollGeneration) return;
-        void this.pollViewerActiveRun().finally(() => {
+        if (
+          generation !== this.#viewerPollGeneration ||
+          epoch !== this.#sessionEpoch ||
+          this.#state.session?.role !== expectedRole
+        ) {
+          return;
+        }
+        void this.pollSessionUpdates().finally(() => {
           scheduleNext();
         });
       }, delay);
@@ -1114,18 +1232,28 @@ export class HanSessionController {
     scheduleNext();
     return () => {
       if (generation === this.#viewerPollGeneration) {
-        this.stopViewerPolling();
+        this.stopSessionPolling();
       }
     };
   }
 
-  stopViewerPolling(): void {
+  startViewerPolling(intervalMs = 2500): () => void {
+    return this.startSessionPolling(intervalMs);
+  }
+
+  stopSessionPolling(): void {
     this.#viewerPollGeneration += 1;
+    this.#pollRequestId += 1;
     this.#viewerPollFailures = 0;
+    this.#viewerPollInFlight = false;
     if (this.#viewerPollTimer !== null) {
       clearTimeout(this.#viewerPollTimer);
       this.#viewerPollTimer = null;
     }
+  }
+
+  stopViewerPolling(): void {
+    this.stopSessionPolling();
   }
 
   #createSessionSignal(): { signal: AbortSignal; release: () => void } {
@@ -1151,7 +1279,7 @@ export class HanSessionController {
     this.#sessionEpoch += 1;
     this.#loadRunAttempt += 1;
     this.#loadTariffsAttempt += 1;
-    this.stopViewerPolling();
+    this.stopSessionPolling();
     this.#abortActiveSessionRequests();
 
     this.#updateState({

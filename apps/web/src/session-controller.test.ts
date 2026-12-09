@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import {
   createHanSessionController,
@@ -1216,5 +1216,334 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
     const html = renderToStaticMarkup(createElement(App, { controller }));
     expect(html).toContain("Aktif tarife kullanılamıyor:");
     expect(html).toContain("Aktif tarifenin geçerlilik süresi dolmuştur.");
+  });
+
+  describe("Global active tariff polling synchronization across Viewer, Operator, and Admin sessions", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("synchronizes A -> B -> A across concurrent Viewer, Operator, and Admin sessions on 2.5s ticks without altering active runs or refetches when unchanged", async () => {
+      vi.useFakeTimers();
+
+      const tariffA = {
+        id: "00000000-0000-4000-8000-000000000001",
+        name: "Tarife A",
+        totalMicrolira: 48_500_000,
+      };
+      const tariffB = {
+        id: "00000000-0000-4000-8000-000000000002",
+        name: "Tarife B",
+        totalMicrolira: 79_200_000,
+      };
+
+      const viewerRun1 = makeRun("SIM-0001-20261210T010000-VIEW0001");
+      const viewerRun2 = {
+        ...makeRun("SIM-0001-20261210T020000-VIEW0002"),
+        scenario_id: "overload_protection",
+        scenario_label: "Aşırı Güç ve Koruma Kilidi",
+      };
+      const opRun1 = {
+        ...makeRun("SIM-0001-20261210T010000-OPER0001"),
+        active: 0,
+      };
+      const opRun2 = {
+        ...makeRun("SIM-0001-20261210T020000-OPER0002"),
+        scenario_id: "normal_day",
+        active: 1,
+      };
+
+      let viewerRuns: SimulationRun[] = [{ ...viewerRun1, active: 1 }];
+      let opRuns: SimulationRun[] = [{ ...opRun1, active: 1 }];
+      let serverActiveTariff = tariffA;
+
+      const counters = {
+        viewer: { runs: 0, dashboard: 0, measurements: 0, writes: 0 },
+        operator: { runs: 0, dashboard: 0, measurements: 0, writes: 0 },
+        admin: { runs: 0, dashboard: 0, measurements: 0, writes: 0 },
+      };
+
+      const makeRoleFetch =
+        (role: "viewer" | "operator" | "admin"): typeof fetch =>
+        (input, init) => {
+          const url = requestUrl(input);
+          const method = init?.method ?? "GET";
+          if (method !== "GET") {
+            counters[role].writes += 1;
+            return Promise.resolve(jsonResponse({ error: "METHOD_NOT_ALLOWED" }, 405));
+          }
+          if (url.endsWith("/api/v1/session")) {
+            return Promise.resolve(jsonResponse(sessionForRole(role)));
+          }
+          if (url.endsWith("/api/v1/simulation-runs")) {
+            counters[role].runs += 1;
+            return Promise.resolve(
+              jsonResponse({
+                runs: role === "viewer" ? viewerRuns : opRuns,
+                activeTariffId: serverActiveTariff.id,
+              }),
+            );
+          }
+          if (url.endsWith("/api/v1/synthetic-scenarios")) {
+            return Promise.resolve(jsonResponse({ scenarios: [] }));
+          }
+          if (url.includes("/api/v1/dashboard")) {
+            counters[role].dashboard += 1;
+            const urlObj = new URL(url, "http://127.0.0.1");
+            const runIdParam = urlObj.searchParams.get("runId") ?? undefined;
+            const resolvedRunId =
+              runIdParam ?? (role === "viewer" ? viewerRun1.run_id : opRun2.run_id);
+            return Promise.resolve(
+              jsonResponse({
+                ...makeDashboard(resolvedRunId),
+                billing: {
+                  excluded_net_export_wh: 0,
+                  pricing_mode: "current_demonstration",
+                  tariff: {
+                    id: serverActiveTariff.id,
+                    name: serverActiveTariff.name,
+                    demonstration: true,
+                    pricesMicroliraPerKWh: {
+                      t1: 2_500_000,
+                      t2: 3_500_000,
+                      t3: 1_750_000,
+                      distribution: 1_000_000,
+                    },
+                  },
+                  bill: {
+                    totalMicrolira: serverActiveTariff.totalMicrolira,
+                    demonstration: true,
+                    tariffId: serverActiveTariff.id,
+                  },
+                },
+              }),
+            );
+          }
+          if (url.includes("/measurements")) {
+            counters[role].measurements += 1;
+            return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+          }
+          return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+        };
+
+      const viewerController = createHanSessionController({ fetchImpl: makeRoleFetch("viewer") });
+      const operatorController = createHanSessionController({
+        fetchImpl: makeRoleFetch("operator"),
+      });
+      const adminController = createHanSessionController({ fetchImpl: makeRoleFetch("admin") });
+
+      // Operator connects while opRun1 is active, then server activates opRun2 and Admin connects
+      await Promise.all([
+        viewerController.connect("viewer-token-valid-1"),
+        operatorController.connect("operator-token-valid"),
+      ]);
+      opRuns = [opRun2, opRun1];
+      await adminController.connect("admin-token-valid-01");
+
+      expect(operatorController.getSnapshot().selectedRunId).toBe(opRun1.run_id);
+      expect(adminController.getSnapshot().selectedRunId).toBe(opRun2.run_id);
+      expect(viewerController.getSnapshot().selectedRunId).toBe(viewerRun1.run_id);
+
+      const stopViewer = viewerController.startSessionPolling(2500);
+      const stopOperator = operatorController.startSessionPolling(2500);
+      const stopAdmin = adminController.startSessionPolling(2500);
+      // Calling startSessionPolling again on the same session replaces (does not duplicate) loop
+      const stopAdminSingle = adminController.startSessionPolling(2500);
+
+      // Criterion 4: Without changes across a 2.5s tick, only lightweight /simulation-runs polls run (0 dashboard/measurements reloads)
+      const dashBeforeStable = {
+        viewer: counters.viewer.dashboard,
+        operator: counters.operator.dashboard,
+        admin: counters.admin.dashboard,
+      };
+      const measBeforeStable = {
+        viewer: counters.viewer.measurements,
+        operator: counters.operator.measurements,
+        admin: counters.admin.measurements,
+      };
+      const runsBeforeStable = {
+        viewer: counters.viewer.runs,
+        operator: counters.operator.runs,
+        admin: counters.admin.runs,
+      };
+
+      await vi.advanceTimersByTimeAsync(2500);
+
+      expect(counters.viewer.runs).toBe(runsBeforeStable.viewer + 1);
+      expect(counters.operator.runs).toBe(runsBeforeStable.operator + 1);
+      expect(counters.admin.runs).toBe(runsBeforeStable.admin + 1); // single loop only
+      expect(counters.viewer.dashboard).toBe(dashBeforeStable.viewer);
+      expect(counters.operator.dashboard).toBe(dashBeforeStable.operator);
+      expect(counters.admin.dashboard).toBe(dashBeforeStable.admin);
+      expect(counters.viewer.measurements).toBe(measBeforeStable.viewer);
+      expect(counters.operator.measurements).toBe(measBeforeStable.operator);
+      expect(counters.admin.measurements).toBe(measBeforeStable.admin);
+
+      // Criterion 1: Another Admin changes global tariff A -> B; at 1.2s it has NOT fired early, at 2.5s all 3 sessions update to B
+      serverActiveTariff = tariffB;
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(viewerController.getSnapshot().activeTariffId).toBe(tariffA.id);
+      expect(operatorController.getSnapshot().activeTariffId).toBe(tariffA.id);
+      expect(adminController.getSnapshot().activeTariffId).toBe(tariffA.id);
+
+      await vi.advanceTimersByTimeAsync(1300);
+      for (const ctrl of [viewerController, operatorController, adminController]) {
+        expect(ctrl.getSnapshot().activeTariffId).toBe(tariffB.id);
+        expect(ctrl.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(tariffB.id);
+        expect(ctrl.getSnapshot().dashboard?.billing?.tariff?.name).toBe("Tarife B");
+      }
+
+      // Criterion 3: Run selections remained untouched & measurements were NOT refetched for tariff-only change
+      expect(viewerController.getSnapshot().selectedRunId).toBe(viewerRun1.run_id);
+      expect(operatorController.getSnapshot().selectedRunId).toBe(opRun1.run_id);
+      expect(adminController.getSnapshot().selectedRunId).toBe(opRun2.run_id);
+      expect(counters.viewer.measurements).toBe(measBeforeStable.viewer);
+      expect(counters.operator.measurements).toBe(measBeforeStable.operator);
+      expect(counters.admin.measurements).toBe(measBeforeStable.admin);
+
+      // Criterion 2: Switching back B -> A synchronizes all 3 sessions to A on next 2.5s tick
+      serverActiveTariff = tariffA;
+      await vi.advanceTimersByTimeAsync(2500);
+      for (const ctrl of [viewerController, operatorController, adminController]) {
+        expect(ctrl.getSnapshot().activeTariffId).toBe(tariffA.id);
+        expect(ctrl.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(tariffA.id);
+        expect(ctrl.getSnapshot().dashboard?.billing?.tariff?.name).toBe("Tarife A");
+      }
+
+      // Criterion 6: Viewer CLI triggers viewerRun2 -> Viewer session atomically updates run + measurements; Operator & Admin stay untouched
+      viewerRuns = [
+        { ...viewerRun2, active: 1 },
+        { ...viewerRun1, active: 0 },
+      ];
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(viewerController.getSnapshot().selectedRunId).toBe(viewerRun2.run_id);
+      expect(viewerController.getSnapshot().dashboard?.run?.run_id).toBe(viewerRun2.run_id);
+      expect(counters.viewer.measurements).toBe(measBeforeStable.viewer + 1);
+      expect(operatorController.getSnapshot().selectedRunId).toBe(opRun1.run_id);
+      expect(adminController.getSnapshot().selectedRunId).toBe(opRun2.run_id);
+
+      // Read-only invariant: polling never issued write requests
+      expect(counters.viewer.writes + counters.operator.writes + counters.admin.writes).toBe(0);
+
+      stopViewer();
+      stopOperator();
+      stopAdmin();
+      stopAdminSingle();
+    });
+
+    it("stops polling on disconnect and role switch and discards stale in-flight polling responses", async () => {
+      vi.useFakeTimers();
+
+      const tariffAId = "00000000-0000-4000-8000-000000000001";
+      const tariffBId = "00000000-0000-4000-8000-000000000002";
+      let serverTariffId = tariffAId;
+      let operatorPollCount = 0;
+      let holdNextOperatorDash = false;
+      const staleDashDeferred = deferred<Response>();
+
+      const fetchMock: typeof fetch = (input, init) => {
+        const url = requestUrl(input);
+        const auth = new Headers(init?.headers).get("authorization") ?? "";
+        const role = auth.includes("admin")
+          ? "admin"
+          : auth.includes("operator")
+            ? "operator"
+            : "viewer";
+
+        if (url.endsWith("/api/v1/session")) {
+          return Promise.resolve(jsonResponse(sessionForRole(role)));
+        }
+        if (url.endsWith("/api/v1/simulation-runs")) {
+          if (role === "operator") operatorPollCount += 1;
+          return Promise.resolve(
+            jsonResponse({
+              runs: [makeRun()],
+              activeTariffId: serverTariffId,
+            }),
+          );
+        }
+        if (url.endsWith("/api/v1/synthetic-scenarios")) {
+          return Promise.resolve(jsonResponse({ scenarios: [] }));
+        }
+        if (url.includes("/api/v1/dashboard")) {
+          if (role === "operator" && holdNextOperatorDash) {
+            holdNextOperatorDash = false;
+            return staleDashDeferred.promise;
+          }
+          return Promise.resolve(
+            jsonResponse({
+              ...makeDashboard(),
+              billing: {
+                excluded_net_export_wh: 0,
+                pricing_mode: "current_demonstration",
+                tariff: {
+                  id: serverTariffId,
+                  name: serverTariffId === tariffAId ? "Tarife A" : "Tarife B",
+                  demonstration: true,
+                  pricesMicroliraPerKWh: {
+                    t1: 2_500_000,
+                    t2: 3_500_000,
+                    t3: 1_750_000,
+                    distribution: 1_000_000,
+                  },
+                },
+                bill: {
+                  totalMicrolira: serverTariffId === tariffAId ? 48_500_000 : 88_000_000,
+                  demonstration: true,
+                  tariffId: serverTariffId,
+                },
+              },
+            }),
+          );
+        }
+        if (url.includes("/measurements")) {
+          return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+        }
+        return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+      };
+
+      const controller = createHanSessionController({ fetchImpl: fetchMock });
+      await controller.connect("operator-token-valid");
+      controller.startSessionPolling(2500);
+      const pollsAtConnect = operatorPollCount;
+
+      // Start an Operator poll that sees serverTariffId = tariffBId, then pause its /dashboard response
+      serverTariffId = tariffBId;
+      holdNextOperatorDash = true;
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(operatorPollCount).toBe(pollsAtConnect + 1);
+
+      // Role switch to Admin (which loads tariffBId -> tariffAId independently) while Operator dash response is still in-flight
+      serverTariffId = tariffAId;
+      await controller.connect("admin-token-valid-01");
+      expect(controller.getSnapshot().session?.role).toBe("admin");
+      expect(controller.getSnapshot().activeTariffId).toBe(tariffAId);
+
+      // Resolving stale Operator dashboard response with tariffBId must NOT overwrite Admin session
+      staleDashDeferred.resolve(
+        jsonResponse({
+          ...makeDashboard(),
+          billing: {
+            excluded_net_export_wh: 0,
+            tariff: { id: tariffBId, name: "Bayat Tarife B", demonstration: true },
+            bill: { totalMicrolira: 99_999_999, demonstration: true, tariffId: tariffBId },
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(controller.getSnapshot().session?.role).toBe("admin");
+      expect(controller.getSnapshot().activeTariffId).toBe(tariffAId);
+      expect(controller.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(tariffAId);
+      // Old Operator poll timer stopped completely after role switch
+      expect(operatorPollCount).toBe(pollsAtConnect + 1);
+
+      // Re-start polling for Admin, verify disconnect stops timer permanently
+      const stopAdmin = controller.startSessionPolling(2500);
+      controller.disconnect();
+      expect(controller.getSnapshot().connected).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(controller.getSnapshot().connected).toBe(false);
+      stopAdmin();
+    });
   });
 });

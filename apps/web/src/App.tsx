@@ -623,11 +623,12 @@ export function App({ controller: providedController }: { controller?: HanSessio
   } = state;
   const isAdmin = session?.role === "admin";
   const isViewer = session?.role === "viewer";
+  const sessionRole = session?.role;
 
   useEffect(() => {
-    if (!connected || !isViewer) return;
-    return controller.startViewerPolling(2500);
-  }, [connected, isViewer, controller]);
+    if (!connected || !sessionRole) return;
+    return controller.startSessionPolling(2500);
+  }, [connected, sessionRole, controller]);
 
   async function handleConnect(event: FormEvent) {
     event.preventDefault();

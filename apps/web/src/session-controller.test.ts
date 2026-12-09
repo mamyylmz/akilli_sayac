@@ -201,7 +201,10 @@ describe("Frontend session management and RBAC UI (SEC-003)", () => {
       return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
     };
 
-    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    const controller = createHanSessionController({
+      fetchImpl: fetchMock,
+      now: () => new Date("2026-12-01T12:00:00+03:00"),
+    });
 
     // Viewer connects and views dashboard + billing + chart + battery + events read-only
     await controller.connect("viewer-token-valid-1");
@@ -212,7 +215,10 @@ describe("Frontend session management and RBAC UI (SEC-003)", () => {
 
     const viewerHtml = renderToStaticMarkup(createElement(App, { controller }));
     expect(viewerHtml).toContain("Bağlı · viewer");
-    expect(viewerHtml).toContain("salt okunur");
+    expect(viewerHtml).toContain("Salt okunur izleme");
+    expect(viewerHtml).not.toContain("Simülasyon Yönetimi");
+    expect(viewerHtml).not.toContain("Yeni test oluştur");
+    expect(viewerHtml).not.toContain("new-test-title");
     expect(viewerHtml).not.toContain("Testi başlat");
     expect(viewerHtml).toContain("Faturalandırma");
     expect(viewerHtml).toContain("48,50");
@@ -224,6 +230,7 @@ describe("Frontend session management and RBAC UI (SEC-003)", () => {
     expect(controller.getSnapshot().session?.role).toBe("operator");
     expect(controller.getSnapshot().session?.canImport).toBe(true);
     const operatorHtml = renderToStaticMarkup(createElement(App, { controller }));
+    expect(operatorHtml).toContain("Simülasyon Yönetimi");
     expect(operatorHtml).toContain("Testi başlat");
     await controller.runSyntheticTest();
     expect(controller.getSnapshot().selectedRunId).toBe(createdRunId);
@@ -234,6 +241,7 @@ describe("Frontend session management and RBAC UI (SEC-003)", () => {
     expect(controller.getSnapshot().session?.canImport).toBe(true);
     const adminHtml = renderToStaticMarkup(createElement(App, { controller }));
     expect(adminHtml).toContain("Bağlı · admin");
+    expect(adminHtml).toContain("Simülasyon Yönetimi");
     expect(adminHtml).toContain("Testi başlat");
   });
 
@@ -270,7 +278,10 @@ describe("Frontend session management and RBAC UI (SEC-003)", () => {
       return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
     };
 
-    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    const controller = createHanSessionController({
+      fetchImpl: fetchMock,
+      now: () => new Date("2026-12-01T12:00:00+03:00"),
+    });
     await controller.connect("operator-token-valid");
     expect(controller.getSnapshot().connected).toBe(true);
     expect(controller.getSnapshot().dashboard).toBeDefined();
@@ -339,7 +350,10 @@ describe("Frontend session management and RBAC UI (SEC-003)", () => {
       return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
     };
 
-    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    const controller = createHanSessionController({
+      fetchImpl: fetchMock,
+      now: () => new Date("2026-12-01T12:00:00+03:00"),
+    });
     await controller.connect("viewer-token-valid-1");
     tokenValid = false;
 
@@ -376,7 +390,10 @@ describe("Frontend session management and RBAC UI (SEC-003)", () => {
       return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
     };
 
-    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    const controller = createHanSessionController({
+      fetchImpl: fetchMock,
+      now: () => new Date("2026-12-01T12:00:00+03:00"),
+    });
     await controller.connect("viewer-token-valid-1");
     const beforeDash = controller.getSnapshot().dashboard;
 
@@ -438,7 +455,10 @@ describe("Frontend session management and RBAC UI (SEC-003)", () => {
     };
 
     let oldSessionConnected = false;
-    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    const controller = createHanSessionController({
+      fetchImpl: fetchMock,
+      now: () => new Date("2026-12-01T12:00:00+03:00"),
+    });
     await controller.connect("old-token-00000001");
     oldSessionConnected = true;
 
@@ -555,7 +575,10 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
       return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
     };
 
-    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    const controller = createHanSessionController({
+      fetchImpl: fetchMock,
+      now: () => new Date("2026-12-01T12:00:00+03:00"),
+    });
 
     // Viewer: no button, cannot open panel
     await controller.connect("viewer-token-valid-1");
@@ -666,7 +689,10 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
       return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
     };
 
-    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    const controller = createHanSessionController({
+      fetchImpl: fetchMock,
+      now: () => new Date("2026-12-01T12:00:00+03:00"),
+    });
     await controller.connect("admin-token-valid-01");
     await controller.openTariffPanel();
 
@@ -766,7 +792,10 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
       return Promise.resolve(jsonResponse({ error: "UNAUTHENTICATED" }, 401));
     };
 
-    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    const controller = createHanSessionController({
+      fetchImpl: fetchMock,
+      now: () => new Date("2026-12-01T12:00:00+03:00"),
+    });
 
     // 1. Admin opens panel and enters form draft, then switches to operator while a tariff request is in flight
     await controller.connect("admin-token-valid-01");
@@ -843,5 +872,234 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
     expect(after401.tariffDraft.name).toBe("");
     expect(after401.tariffDraft.t2TlPerKwh).toBe("");
     expect(after401.error).toBe(SESSION_EXPIRED_ERROR_MESSAGE);
+  });
+
+  it("supports tariff list edit mode, delete confirmation, past start-date rejection, and repeated A->B->A->C->B switching", async () => {
+    const tariffB: TariffItem = {
+      ...defaultTariff,
+      id: "22222222-2222-4222-8222-222222222222",
+      name: "Tarife B",
+      validFrom: "2026-12-01T00:00:00+03:00",
+    };
+    const tariffC: TariffItem = {
+      ...defaultTariff,
+      id: "33333333-3333-4333-8333-333333333333",
+      name: "Tarife C",
+      validFrom: "2026-12-01T00:00:00+03:00",
+    };
+    const tariffs: TariffItem[] = [defaultTariff, tariffB, tariffC];
+    let activeTariff: TariffItem = defaultTariff;
+    let deleteCalls = 0;
+
+    const fetchMock: typeof fetch = (input, init) => {
+      const url = requestUrl(input);
+      if (url.endsWith("/api/v1/session"))
+        return Promise.resolve(jsonResponse(sessionForRole("admin")));
+      if (url.endsWith("/api/v1/simulation-runs")) {
+        return Promise.resolve(jsonResponse({ runs: [makeRun()] }));
+      }
+      if (url.endsWith("/api/v1/synthetic-scenarios")) {
+        return Promise.resolve(jsonResponse({ scenarios: [] }));
+      }
+      if (url.includes("/api/v1/dashboard")) {
+        return Promise.resolve(
+          jsonResponse({
+            ...makeDashboard(),
+            billing: {
+              excluded_net_export_wh: 0,
+              tariff: {
+                name: activeTariff.name,
+                demonstration: activeTariff.demonstration,
+                pricesMicroliraPerKWh: activeTariff.pricesMicroliraPerKWh,
+              },
+              bill: {
+                totalMicrolira: 48_500_000,
+                demonstration: activeTariff.demonstration,
+                tariffId: activeTariff.id,
+              },
+            },
+          }),
+        );
+      }
+      if (url.includes("/measurements")) {
+        return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+      }
+      if (url.endsWith("/api/v1/tariffs") && (!init?.method || init.method === "GET")) {
+        return Promise.resolve(jsonResponse({ tariffs }));
+      }
+      if (url.includes("/api/v1/tariffs/") && init?.method === "DELETE") {
+        deleteCalls += 1;
+        const targetId = url.split("/").pop() ?? "";
+        if (targetId === activeTariff.id) {
+          return Promise.resolve(
+            jsonResponse(
+              {
+                error: "TARIFF_IN_ACTIVE_USE",
+                message: "Aktif simülasyon faturasında kullanılan tarife kaldırılamaz.",
+              },
+              409,
+            ),
+          );
+        }
+        const idx = tariffs.findIndex((item) => item.id === targetId);
+        if (idx === -1) return Promise.resolve(jsonResponse({ error: "TARIFF_NOT_FOUND" }, 404));
+        const [removed] = tariffs.splice(idx, 1);
+        return Promise.resolve(
+          jsonResponse({
+            removed: true,
+            action: "deleted",
+            tariffId: targetId,
+            name: removed!.name,
+          }),
+        );
+      }
+      if (url.includes("/bills") && init?.method === "POST") {
+        const rawBody = typeof init.body === "string" ? init.body : "";
+        const body = JSON.parse(rawBody) as { tariffId: string };
+        const matched = tariffs.find((item) => item.id === body.tariffId);
+        if (!matched)
+          return Promise.resolve(jsonResponse({ error: "RUN_OR_TARIFF_NOT_FOUND" }, 404));
+        activeTariff = matched;
+        return Promise.resolve(jsonResponse({ bill: { tariffId: matched.id } }, 200));
+      }
+      return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+    };
+
+    const controller = createHanSessionController({
+      fetchImpl: fetchMock,
+      now: () => new Date("2026-12-01T12:00:00+03:00"),
+    });
+    await controller.connect("admin-token-valid-01");
+    await controller.openTariffPanel();
+
+    // Past start date rejected locally before POST
+    controller.updateTariffDraft({
+      name: "Geçmiş Tarife",
+      t1TlPerKwh: "2,50",
+      t2TlPerKwh: "3,50",
+      t3TlPerKwh: "1,75",
+      distributionTlPerKwh: "1,00",
+      validFrom: "2026-11-30",
+    });
+    expect(await controller.createTariff()).toBe(false);
+    expect(controller.getSnapshot().tariffFieldErrors.validFrom).toBe(
+      "Yeni tarifeler geçmiş bir tarihten itibaren geçerli olacak şekilde oluşturulamaz.",
+    );
+
+    // Repeated switching A -> B -> A -> C -> B
+    for (const nextId of [tariffB.id, defaultTariff.id, tariffC.id, tariffB.id]) {
+      expect(await controller.calculateRunBill(nextId)).toBe(true);
+      expect(controller.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(nextId);
+    }
+
+    // Edit mode & confirmation flow
+    controller.toggleTariffEditMode();
+    expect(controller.getSnapshot().editingTariffList).toBe(true);
+    const editModeHtml = renderToStaticMarkup(createElement(App, { controller }));
+    expect(editModeHtml).toContain("Düzenlemeyi Bitir");
+    expect(editModeHtml).toContain("Kaldır");
+    expect(editModeHtml).not.toContain("Bu tarife ile fatura hesapla");
+
+    // Request delete -> inline confirmation shown, cancel works without DELETE
+    controller.requestDeleteTariff(tariffC.id);
+    const confirmHtml = renderToStaticMarkup(createElement(App, { controller }));
+    expect(confirmHtml).toContain("Kaldırmayı onayla");
+    expect(confirmHtml).toContain("Vazgeç");
+    controller.cancelDeleteTariff();
+    expect(deleteCalls).toBe(0);
+
+    // Confirm delete on unused tariffC -> succeeds and removes from list
+    controller.requestDeleteTariff(tariffC.id);
+    expect(await controller.deleteTariff(tariffC.id)).toBe(true);
+    expect(deleteCalls).toBe(1);
+    expect(controller.getSnapshot().tariffs.map((t) => t.id)).toEqual([
+      defaultTariff.id,
+      tariffB.id,
+    ]);
+
+    // Attempting to delete currently active tariffB -> shows 409 error
+    controller.requestDeleteTariff(tariffB.id);
+    expect(await controller.deleteTariff(tariffB.id)).toBe(false);
+    expect(controller.getSnapshot().tariffError).toContain("kaldırılamaz");
+
+    // Exit edit mode cleanly
+    controller.toggleTariffEditMode();
+    expect(controller.getSnapshot().editingTariffList).toBe(false);
+  });
+
+  it("synchronizes live Viewer dashboard on CLI run updates via controlled polling and stops on disconnect/401", async () => {
+    const run1 = makeRun("SIM-0001-20261206T193000-A1B2C3D4");
+    const run2 = {
+      ...makeRun("SIM-0001-20261206T200000-CAFEBABE"),
+      scenario_id: "overload_protection",
+      scenario_label: "Aşırı Güç ve Koruma Kilidi",
+    };
+
+    let activeRuns: SimulationRun[] = [run1];
+    let return401 = false;
+    let return500 = false;
+    let runsGetCount = 0;
+
+    const fetchMock: typeof fetch = (input) => {
+      const url = requestUrl(input);
+      if (return401 && url.endsWith("/api/v1/simulation-runs")) {
+        return Promise.resolve(jsonResponse({ error: "UNAUTHENTICATED" }, 401));
+      }
+      if (return500 && url.endsWith("/api/v1/simulation-runs")) {
+        return Promise.resolve(jsonResponse({ error: "TEMP_ERROR" }, 500));
+      }
+      if (url.endsWith("/api/v1/session")) {
+        return Promise.resolve(jsonResponse(sessionForRole("viewer")));
+      }
+      if (url.endsWith("/api/v1/simulation-runs")) {
+        runsGetCount += 1;
+        return Promise.resolve(jsonResponse({ runs: activeRuns }));
+      }
+      if (url.endsWith("/api/v1/synthetic-scenarios")) {
+        return Promise.resolve(jsonResponse({ scenarios: [] }));
+      }
+      if (url.includes("/api/v1/dashboard")) {
+        const targetId = url.includes(run2.run_id) ? run2.run_id : run1.run_id;
+        return Promise.resolve(jsonResponse(makeDashboard(targetId)));
+      }
+      if (url.includes("/measurements")) {
+        return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+      }
+      return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+    };
+
+    const controller = createHanSessionController({ fetchImpl: fetchMock });
+    await controller.connect("viewer-token-valid-1");
+    expect(controller.getSnapshot().selectedRunId).toBe(run1.run_id);
+
+    // No change -> does not re-fetch dashboard or measurements
+    const beforeRunsGet = runsGetCount;
+    expect(await controller.pollViewerActiveRun()).toBe(true);
+    expect(runsGetCount).toBe(beforeRunsGet + 1);
+    expect(controller.getSnapshot().selectedRunId).toBe(run1.run_id);
+
+    // CLI triggers a new Viewer active run -> polling switches atomically to run2
+    activeRuns = [
+      { ...run2, active: 1 },
+      { ...run1, active: 0 },
+    ];
+    expect(await controller.pollViewerActiveRun()).toBe(true);
+    expect(controller.getSnapshot().selectedRunId).toBe(run2.run_id);
+    expect(controller.getSnapshot().dashboard?.run?.run_id).toBe(run2.run_id);
+
+    // Transient 500 error preserves Viewer dashboard and session
+    return500 = true;
+    expect(await controller.pollViewerActiveRun()).toBe(false);
+    expect(controller.getSnapshot().connected).toBe(true);
+    expect(controller.getSnapshot().selectedRunId).toBe(run2.run_id);
+    return500 = false;
+
+    // 401 during poll clears session and stops polling
+    const stop = controller.startViewerPolling(2500);
+    return401 = true;
+    expect(await controller.pollViewerActiveRun()).toBe(false);
+    expect(controller.getSnapshot().connected).toBe(false);
+    expect(controller.getSnapshot().error).toBe(SESSION_EXPIRED_ERROR_MESSAGE);
+    stop();
   });
 });

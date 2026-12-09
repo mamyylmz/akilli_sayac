@@ -166,6 +166,24 @@ export interface SimulationImportResult {
   events: number;
 }
 
+export type SimulationScope = "operational" | "viewer";
+
+export class TariffArchivedError extends Error {
+  constructor(message = "Archived tariff cannot be used for billing selection") {
+    super(message);
+    this.name = "TariffArchivedError";
+  }
+}
+
+export type DeleteTariffResult =
+  | { status: "deleted" | "archived"; tariffId: string; name: string }
+  | { status: "not_found" }
+  | {
+      status: "protected";
+      code: "DEFAULT_TARIFF_PROTECTED" | "TARIFF_IN_ACTIVE_USE" | "LAST_TARIFF_PROTECTED";
+      message: string;
+    };
+
 export class MeterDatabase {
   readonly #database: DatabaseSync;
 
@@ -268,7 +286,8 @@ export class MeterDatabase {
         events_sha256 TEXT NOT NULL,
         metadata_json TEXT NOT NULL,
         imported_at TEXT NOT NULL,
-        imported_by TEXT NOT NULL
+        imported_by TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'operational' CHECK (scope IN ('operational', 'viewer'))
       );
 
       CREATE INDEX IF NOT EXISTS simulation_runs_meter_day
@@ -339,9 +358,12 @@ export class MeterDatabase {
 
       CREATE TABLE IF NOT EXISTS active_simulation_runs (
         meter_id TEXT PRIMARY KEY REFERENCES meters(id),
-        run_id TEXT NOT NULL REFERENCES simulation_runs(run_id),
-        selected_at TEXT NOT NULL,
-        selected_by TEXT NOT NULL
+        run_id TEXT REFERENCES simulation_runs(run_id),
+        selected_at TEXT,
+        selected_by TEXT,
+        viewer_run_id TEXT REFERENCES simulation_runs(run_id),
+        viewer_selected_at TEXT,
+        viewer_selected_by TEXT
       );
 
       CREATE TABLE IF NOT EXISTS control_commands (
@@ -374,6 +396,7 @@ export class MeterDatabase {
         valid_from TEXT NOT NULL,
         valid_until TEXT,
         demonstration INTEGER NOT NULL CHECK (demonstration IN (0, 1)),
+        archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
         config_json TEXT NOT NULL
       );
 
@@ -389,6 +412,15 @@ export class MeterDatabase {
         tariff_config_json TEXT NOT NULL,
         bill_json TEXT NOT NULL,
         PRIMARY KEY (run_id, tariff_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS run_billing_selections (
+        scope TEXT NOT NULL CHECK (scope IN ('operational', 'viewer')),
+        run_id TEXT NOT NULL REFERENCES simulation_runs(run_id) ON DELETE CASCADE,
+        tariff_id TEXT NOT NULL REFERENCES tariff_configs(id),
+        selected_at TEXT NOT NULL,
+        selected_by TEXT NOT NULL,
+        PRIMARY KEY (scope, run_id)
       );
 
       CREATE TABLE IF NOT EXISTS audit_events (
@@ -412,6 +444,81 @@ export class MeterDatabase {
         "ALTER TABLE control_commands ADD COLUMN protocol_status TEXT NOT NULL DEFAULT 'accepted'",
       );
     }
+
+    const simulationRunColumns = this.#database
+      .prepare("PRAGMA table_info(simulation_runs)")
+      .all() as Array<{ name: string }>;
+    if (!simulationRunColumns.some((column) => column.name === "scope")) {
+      this.#database.exec(
+        "ALTER TABLE simulation_runs ADD COLUMN scope TEXT NOT NULL DEFAULT 'operational' CHECK (scope IN ('operational', 'viewer'))",
+      );
+    }
+
+    const tariffColumns = this.#database
+      .prepare("PRAGMA table_info(tariff_configs)")
+      .all() as Array<{ name: string }>;
+    if (!tariffColumns.some((column) => column.name === "archived")) {
+      this.#database.exec(
+        "ALTER TABLE tariff_configs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))",
+      );
+    }
+
+    const activeRunColumns = this.#database
+      .prepare("PRAGMA table_info(active_simulation_runs)")
+      .all() as Array<{ name: string }>;
+    if (!activeRunColumns.some((column) => column.name === "viewer_run_id")) {
+      this.#database.exec("BEGIN IMMEDIATE");
+      try {
+        this.#database.exec(`
+          CREATE TABLE active_simulation_runs_v2 (
+            meter_id TEXT PRIMARY KEY REFERENCES meters(id),
+            run_id TEXT REFERENCES simulation_runs(run_id),
+            selected_at TEXT,
+            selected_by TEXT,
+            viewer_run_id TEXT REFERENCES simulation_runs(run_id),
+            viewer_selected_at TEXT,
+            viewer_selected_by TEXT
+          );
+          INSERT INTO active_simulation_runs_v2 (
+            meter_id, run_id, selected_at, selected_by,
+            viewer_run_id, viewer_selected_at, viewer_selected_by
+          )
+          SELECT meter_id, run_id, selected_at, selected_by,
+                 run_id, selected_at, selected_by
+          FROM active_simulation_runs;
+          DROP TABLE active_simulation_runs;
+          ALTER TABLE active_simulation_runs_v2 RENAME TO active_simulation_runs;
+        `);
+        this.#database.exec("COMMIT");
+      } catch (error) {
+        this.#database.exec("ROLLBACK");
+        throw error;
+      }
+    }
+
+    this.#database.exec(`
+      INSERT OR IGNORE INTO run_billing_selections (scope, run_id, tariff_id, selected_at, selected_by)
+      SELECT r.scope, b.run_id, b.tariff_id, b.calculated_at, 'migration'
+      FROM billing_snapshots b
+      JOIN simulation_runs r ON r.run_id = b.run_id
+      WHERE b.calculated_at = (
+        SELECT MAX(b2.calculated_at)
+        FROM billing_snapshots b2
+        WHERE b2.run_id = b.run_id
+      );
+
+      INSERT OR IGNORE INTO run_billing_selections (scope, run_id, tariff_id, selected_at, selected_by)
+      SELECT 'viewer', a.viewer_run_id, b.tariff_id, b.calculated_at, 'migration'
+      FROM active_simulation_runs a
+      JOIN billing_snapshots b ON b.run_id = a.viewer_run_id
+      WHERE a.viewer_run_id IS NOT NULL
+        AND b.calculated_at = (
+          SELECT MAX(b2.calculated_at)
+          FROM billing_snapshots b2
+          WHERE b2.run_id = a.viewer_run_id
+        );
+    `);
+
     this.saveTariff(DEFAULT_DEMO_TARIFF);
   }
 
@@ -572,7 +679,11 @@ export class MeterDatabase {
     }
   }
 
-  ingestSimulinkPackage(imported: SimulinkImportPackage, actorId: string): SimulationImportResult {
+  ingestSimulinkPackage(
+    imported: SimulinkImportPackage,
+    actorId: string,
+    scope: SimulationScope = "operational",
+  ): SimulationImportResult {
     const { metadata } = imported;
     const existing = this.#database
       .prepare("SELECT run_id FROM simulation_runs WHERE run_id = ?")
@@ -595,8 +706,8 @@ export class MeterDatabase {
              run_id, meter_id, schema_version, data_type, is_fixture, day, timezone,
              interval_minutes, measurement_count, event_count, source, trusted_source,
              metadata_filename, measurement_sha256, events_sha256, metadata_json,
-             imported_at, imported_by
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+             imported_at, imported_by, scope
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           metadata.run_id,
@@ -616,6 +727,7 @@ export class MeterDatabase {
           imported.metadataJson,
           importedAt,
           actorId,
+          scope,
         );
 
       const insertMeasurement = this.#database.prepare(
@@ -700,42 +812,62 @@ export class MeterDatabase {
           last.inductiveKvarh,
           last.capacitiveKvarh,
         );
-      this.#database
-        .prepare(
-          `INSERT INTO active_simulation_runs (meter_id, run_id, selected_at, selected_by)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(meter_id) DO UPDATE SET
-             run_id = excluded.run_id,
-             selected_at = excluded.selected_at,
-             selected_by = excluded.selected_by`,
-        )
-        .run(metadata.sayac_id, metadata.run_id, importedAt, actorId);
-      this.#database
-        .prepare(
-          `UPDATE meters SET relay_state = ?, grid_state = ?, overload_active = ?,
-             last_simulation_time = ?, updated_at = ? WHERE id = ?`,
-        )
-        .run(
-          last.relayClosed ? "energized" : "deenergized",
-          last.status === 4 ? "unavailable" : "available",
-          last.overloadWarning ? 1 : 0,
-          last.minute / 60,
-          importedAt,
-          metadata.sayac_id,
-        );
-      this.#insertAudit(metadata.sayac_id, actorId, "simulink.run.imported", importedAt, {
-        runId: metadata.run_id,
-        fixture: imported.fixture,
-        measurementCount: imported.measurements.length,
-        eventCount: imported.events.length,
-        trustedPhysicalSource: false,
-      });
+      if (scope === "viewer") {
+        this.#database
+          .prepare(
+            `INSERT INTO active_simulation_runs (meter_id, viewer_run_id, viewer_selected_at, viewer_selected_by)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(meter_id) DO UPDATE SET
+               viewer_run_id = excluded.viewer_run_id,
+               viewer_selected_at = excluded.viewer_selected_at,
+               viewer_selected_by = excluded.viewer_selected_by`,
+          )
+          .run(metadata.sayac_id, metadata.run_id, importedAt, actorId);
+      } else {
+        this.#database
+          .prepare(
+            `INSERT INTO active_simulation_runs (meter_id, run_id, selected_at, selected_by)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(meter_id) DO UPDATE SET
+               run_id = excluded.run_id,
+               selected_at = excluded.selected_at,
+               selected_by = excluded.selected_by`,
+          )
+          .run(metadata.sayac_id, metadata.run_id, importedAt, actorId);
+        this.#database
+          .prepare(
+            `UPDATE meters SET relay_state = ?, grid_state = ?, overload_active = ?,
+               last_simulation_time = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(
+            last.relayClosed ? "energized" : "deenergized",
+            last.status === 4 ? "unavailable" : "available",
+            last.overloadWarning ? 1 : 0,
+            last.minute / 60,
+            importedAt,
+            metadata.sayac_id,
+          );
+      }
+      this.#insertAudit(
+        metadata.sayac_id,
+        actorId,
+        scope === "viewer" ? "simulink.viewer_run.imported" : "simulink.run.imported",
+        importedAt,
+        {
+          runId: metadata.run_id,
+          scope,
+          fixture: imported.fixture,
+          measurementCount: imported.measurements.length,
+          eventCount: imported.events.length,
+          trustedPhysicalSource: false,
+        },
+      );
       this.#database.exec("COMMIT");
     } catch (error) {
       this.#database.exec("ROLLBACK");
       throw error;
     }
-    this.calculateRunBill(metadata.run_id, DEFAULT_DEMO_TARIFF_ID);
+    this.calculateRunBill(metadata.run_id, DEFAULT_DEMO_TARIFF_ID, { scope, actorId });
     return {
       inserted: true,
       runId: metadata.run_id,
@@ -758,19 +890,49 @@ export class MeterDatabase {
     return Boolean(row);
   }
 
-  listSimulationRuns(meterId: string): Array<Record<string, unknown>> {
-    const rows = this.#database
+  isRunAccessibleInScope(meterId: string, runId: string, scope: SimulationScope): boolean {
+    if (scope === "viewer") {
+      const row = this.#database
+        .prepare(
+          `SELECT 1 FROM simulation_runs r
+           LEFT JOIN active_simulation_runs a ON a.meter_id = r.meter_id
+           WHERE r.run_id = ? AND r.meter_id = ?
+             AND (r.scope = 'viewer' OR a.viewer_run_id = r.run_id)`,
+        )
+        .get(runId, meterId);
+      return Boolean(row);
+    }
+    const row = this.#database
       .prepare(
-        `SELECT r.run_id, r.meter_id, r.schema_version, r.data_type, r.is_fixture,
-                r.day, r.timezone, r.measurement_count, r.event_count, r.source, r.trusted_source,
-                r.metadata_filename, r.measurement_sha256, r.events_sha256, r.metadata_json,
-                r.imported_at, CASE WHEN a.run_id = r.run_id THEN 1 ELSE 0 END AS active
-         FROM simulation_runs r
-         LEFT JOIN active_simulation_runs a ON a.meter_id = r.meter_id
-         WHERE r.meter_id = ?
-         ORDER BY r.day DESC, r.imported_at DESC`,
+        "SELECT 1 FROM simulation_runs WHERE run_id = ? AND meter_id = ? AND scope = 'operational'",
       )
-      .all(meterId) as Array<Record<string, unknown>>;
+      .get(runId, meterId);
+    return Boolean(row);
+  }
+
+  listSimulationRuns(
+    meterId: string,
+    scope: SimulationScope = "operational",
+  ): Array<Record<string, unknown>> {
+    const sql =
+      scope === "viewer"
+        ? `SELECT r.run_id, r.meter_id, r.schema_version, r.data_type, r.is_fixture,
+                  r.day, r.timezone, r.measurement_count, r.event_count, r.source, r.trusted_source,
+                  r.metadata_filename, r.measurement_sha256, r.events_sha256, r.metadata_json,
+                  r.imported_at, r.scope, CASE WHEN a.viewer_run_id = r.run_id THEN 1 ELSE 0 END AS active
+           FROM simulation_runs r
+           LEFT JOIN active_simulation_runs a ON a.meter_id = r.meter_id
+           WHERE r.meter_id = ? AND (r.scope = 'viewer' OR a.viewer_run_id = r.run_id)
+           ORDER BY r.day DESC, r.imported_at DESC`
+        : `SELECT r.run_id, r.meter_id, r.schema_version, r.data_type, r.is_fixture,
+                  r.day, r.timezone, r.measurement_count, r.event_count, r.source, r.trusted_source,
+                  r.metadata_filename, r.measurement_sha256, r.events_sha256, r.metadata_json,
+                  r.imported_at, r.scope, CASE WHEN a.run_id = r.run_id THEN 1 ELSE 0 END AS active
+           FROM simulation_runs r
+           LEFT JOIN active_simulation_runs a ON a.meter_id = r.meter_id
+           WHERE r.meter_id = ? AND r.scope = 'operational'
+           ORDER BY r.day DESC, r.imported_at DESC`;
+    const rows = this.#database.prepare(sql).all(meterId) as Array<Record<string, unknown>>;
 
     return rows
       .map((row): Record<string, unknown> => {
@@ -807,7 +969,9 @@ export class MeterDatabase {
 
   selectSimulationRun(meterId: string, runId: string, actorId: string): boolean {
     const exists = this.#database
-      .prepare("SELECT run_id FROM simulation_runs WHERE run_id = ? AND meter_id = ?")
+      .prepare(
+        "SELECT run_id FROM simulation_runs WHERE run_id = ? AND meter_id = ? AND scope = 'operational'",
+      )
       .get(runId, meterId);
     if (!exists) return false;
     const now = new Date().toISOString();
@@ -877,75 +1041,214 @@ export class MeterDatabase {
 
   listTariffs(): TariffConfig[] {
     const rows = this.#database
-      .prepare("SELECT config_json FROM tariff_configs ORDER BY valid_from DESC, name")
+      .prepare(
+        "SELECT config_json FROM tariff_configs WHERE archived = 0 ORDER BY valid_from DESC, name",
+      )
       .all() as Array<{ config_json: string }>;
     return rows.map((row) => tariffConfigSchema.parse(JSON.parse(row.config_json) as unknown));
   }
 
-  calculateRunBill(runId: string, tariffId: string): Record<string, unknown> {
-    const existing = this.#database
-      .prepare("SELECT * FROM billing_snapshots WHERE run_id = ? AND tariff_id = ?")
-      .get(runId, tariffId) as Record<string, unknown> | undefined;
-    if (existing)
-      return { ...existing, bill: JSON.parse(String(existing.bill_json)) as BillResult };
+  deleteOrArchiveTariff(tariffId: string, actorId: string): DeleteTariffResult {
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      const target = this.#database
+        .prepare("SELECT id, name, archived FROM tariff_configs WHERE id = ?")
+        .get(tariffId) as { id: string; name: string; archived: number } | undefined;
+      if (!target || target.archived === 1) {
+        this.#database.exec("ROLLBACK");
+        return { status: "not_found" };
+      }
+
+      if (tariffId === DEFAULT_DEMO_TARIFF_ID) {
+        this.#database.exec("ROLLBACK");
+        return {
+          status: "protected",
+          code: "DEFAULT_TARIFF_PROTECTED",
+          message: "Sistem varsayılan tarifesi kaldırılamaz.",
+        };
+      }
+
+      const activeSelection = this.#database
+        .prepare(
+          `SELECT 1 FROM active_simulation_runs a
+           JOIN run_billing_selections s
+             ON (s.scope = 'operational' AND s.run_id = a.run_id)
+             OR (s.scope = 'viewer' AND s.run_id = a.viewer_run_id)
+           WHERE s.tariff_id = ?
+           LIMIT 1`,
+        )
+        .get(tariffId);
+      if (activeSelection) {
+        this.#database.exec("ROLLBACK");
+        return {
+          status: "protected",
+          code: "TARIFF_IN_ACTIVE_USE",
+          message:
+            "Aktif simülasyon faturasında kullanılan tarife kaldırılamaz. Önce başka bir tarife seçin.",
+        };
+      }
+
+      const usableCountRow = this.#database
+        .prepare("SELECT COUNT(*) AS count FROM tariff_configs WHERE archived = 0")
+        .get() as { count: number };
+      if (usableCountRow.count <= 1) {
+        this.#database.exec("ROLLBACK");
+        return {
+          status: "protected",
+          code: "LAST_TARIFF_PROTECTED",
+          message: "Sistemdeki son kullanılabilir tarife kaldırılamaz.",
+        };
+      }
+
+      const referencedSnapshot = this.#database
+        .prepare("SELECT 1 FROM billing_snapshots WHERE tariff_id = ? LIMIT 1")
+        .get(tariffId);
+      const referencedSelection = this.#database
+        .prepare("SELECT 1 FROM run_billing_selections WHERE tariff_id = ? LIMIT 1")
+        .get(tariffId);
+
+      const now = new Date().toISOString();
+      if (referencedSnapshot || referencedSelection) {
+        this.#database.prepare("UPDATE tariff_configs SET archived = 1 WHERE id = ?").run(tariffId);
+        this.#insertAudit(null, actorId, "tariff.archived", now, {
+          tariffId,
+          name: target.name,
+        });
+        this.#database.exec("COMMIT");
+        return { status: "archived", tariffId, name: target.name };
+      }
+
+      this.#database.prepare("DELETE FROM tariff_configs WHERE id = ?").run(tariffId);
+      this.#insertAudit(null, actorId, "tariff.deleted", now, {
+        tariffId,
+        name: target.name,
+      });
+      this.#database.exec("COMMIT");
+      return { status: "deleted", tariffId, name: target.name };
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  calculateRunBill(
+    runId: string,
+    tariffId: string,
+    options: { scope?: SimulationScope; actorId?: string } = {},
+  ): Record<string, unknown> {
+    const scope: SimulationScope = options.scope ?? "operational";
+    const actorId = options.actorId ?? "system";
     const run = this.#database
       .prepare(
-        `SELECT r.day, e.t1_kwh, e.t2_kwh, e.t3_kwh
+        `SELECT r.day, r.scope, e.t1_kwh, e.t2_kwh, e.t3_kwh
          FROM simulation_runs r JOIN simulation_run_energy e ON e.run_id = r.run_id
          WHERE r.run_id = ?`,
       )
-      .get(runId) as { day: string; t1_kwh: number; t2_kwh: number; t3_kwh: number } | undefined;
+      .get(runId) as
+      | { day: string; scope: SimulationScope; t1_kwh: number; t2_kwh: number; t3_kwh: number }
+      | undefined;
     const tariffRow = this.#database
-      .prepare("SELECT config_json FROM tariff_configs WHERE id = ?")
-      .get(tariffId) as { config_json: string } | undefined;
-    if (!run || !tariffRow) throw new Error("Run or tariff was not found");
+      .prepare("SELECT config_json, archived FROM tariff_configs WHERE id = ?")
+      .get(tariffId) as { config_json: string; archived: number } | undefined;
+    if (!run || !tariffRow || (scope === "operational" && run.scope !== "operational")) {
+      throw new Error("Run or tariff was not found");
+    }
+    if (tariffRow.archived === 1) {
+      throw new TariffArchivedError("Arşivlenmiş tarife yeni fatura seçiminde kullanılamaz");
+    }
+
     const tariff = tariffConfigSchema.parse(JSON.parse(tariffRow.config_json) as unknown);
-    const rawWh = [run.t1_kwh, run.t2_kwh, run.t3_kwh].map((value) => Math.round(value * 1000));
-    const billableWh = rawWh.map((value) => Math.max(0, value));
-    const excludedNetExportWh = rawWh.reduce((sum, value) => sum + Math.max(0, -value), 0);
     const periodStartedAt = `${run.day}T00:00:00+03:00`;
-    const bill = calculateBill(
-      {
-        t1Wh: billableWh[0] ?? 0,
-        t2Wh: billableWh[1] ?? 0,
-        t3Wh: billableWh[2] ?? 0,
-        periodStartedAt,
-      },
-      tariff,
-    );
-    const calculatedAt = new Date().toISOString();
+    const periodMs = Date.parse(periodStartedAt);
+    if (
+      periodMs < Date.parse(tariff.validFrom) ||
+      (tariff.validUntil && periodMs >= Date.parse(tariff.validUntil))
+    ) {
+      throw new RangeError("Tariff is not valid for the billing period");
+    }
+
+    const now = new Date().toISOString();
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.#database
+        .prepare("SELECT * FROM billing_snapshots WHERE run_id = ? AND tariff_id = ?")
+        .get(runId, tariffId) as Record<string, unknown> | undefined;
+
+      if (existing) {
+        this.#upsertRunBillingSelection(scope, runId, tariffId, now, actorId);
+        this.#database.exec("COMMIT");
+        return { ...existing, bill: JSON.parse(String(existing.bill_json)) as BillResult };
+      }
+
+      const rawWh = [run.t1_kwh, run.t2_kwh, run.t3_kwh].map((value) => Math.round(value * 1000));
+      const billableWh = rawWh.map((value) => Math.max(0, value));
+      const excludedNetExportWh = rawWh.reduce((sum, value) => sum + Math.max(0, -value), 0);
+      const bill = calculateBill(
+        {
+          t1Wh: billableWh[0] ?? 0,
+          t2Wh: billableWh[1] ?? 0,
+          t3Wh: billableWh[2] ?? 0,
+          periodStartedAt,
+        },
+        tariff,
+      );
+      this.#database
+        .prepare(
+          `INSERT INTO billing_snapshots (
+             run_id, tariff_id, calculated_at, period_started_at, t1_wh, t2_wh, t3_wh,
+             excluded_net_export_wh, tariff_config_json, bill_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          runId,
+          tariffId,
+          now,
+          periodStartedAt,
+          billableWh[0] ?? 0,
+          billableWh[1] ?? 0,
+          billableWh[2] ?? 0,
+          excludedNetExportWh,
+          JSON.stringify(tariff),
+          JSON.stringify(bill),
+        );
+      this.#upsertRunBillingSelection(scope, runId, tariffId, now, actorId);
+      this.#database.exec("COMMIT");
+      return {
+        run_id: runId,
+        tariff_id: tariffId,
+        calculated_at: now,
+        period_started_at: periodStartedAt,
+        t1_wh: billableWh[0] ?? 0,
+        t2_wh: billableWh[1] ?? 0,
+        t3_wh: billableWh[2] ?? 0,
+        excluded_net_export_wh: excludedNetExportWh,
+        tariff_config_json: JSON.stringify(tariff),
+        bill_json: JSON.stringify(bill),
+        bill,
+      };
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  #upsertRunBillingSelection(
+    scope: SimulationScope,
+    runId: string,
+    tariffId: string,
+    selectedAt: string,
+    selectedBy: string,
+  ): void {
     this.#database
       .prepare(
-        `INSERT INTO billing_snapshots (
-           run_id, tariff_id, calculated_at, period_started_at, t1_wh, t2_wh, t3_wh,
-           excluded_net_export_wh, tariff_config_json, bill_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO run_billing_selections (scope, run_id, tariff_id, selected_at, selected_by)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(scope, run_id) DO UPDATE SET
+           tariff_id = excluded.tariff_id,
+           selected_at = excluded.selected_at,
+           selected_by = excluded.selected_by`,
       )
-      .run(
-        runId,
-        tariffId,
-        calculatedAt,
-        periodStartedAt,
-        billableWh[0] ?? 0,
-        billableWh[1] ?? 0,
-        billableWh[2] ?? 0,
-        excludedNetExportWh,
-        JSON.stringify(tariff),
-        JSON.stringify(bill),
-      );
-    return {
-      run_id: runId,
-      tariff_id: tariffId,
-      calculated_at: calculatedAt,
-      period_started_at: periodStartedAt,
-      t1_wh: billableWh[0] ?? 0,
-      t2_wh: billableWh[1] ?? 0,
-      t3_wh: billableWh[2] ?? 0,
-      excluded_net_export_wh: excludedNetExportWh,
-      tariff_config_json: JSON.stringify(tariff),
-      bill_json: JSON.stringify(bill),
-      bill,
-    };
+      .run(scope, runId, tariffId, selectedAt, selectedBy);
   }
 
   getMeterStatus(meterId: string): MeterStatus | undefined {
@@ -965,18 +1268,62 @@ export class MeterDatabase {
     };
   }
 
-  dashboard(meterId: string, requestedRunId?: string): DashboardSnapshot {
+  getViewerSimulationStatus(meterId: string): {
+    hasActiveRun: boolean;
+    run: Record<string, unknown> | null;
+  } {
+    const row = this.#database
+      .prepare(
+        `SELECT r.*, a.viewer_selected_at, a.viewer_selected_by
+         FROM simulation_runs r
+         JOIN active_simulation_runs a ON a.viewer_run_id = r.run_id
+         WHERE a.meter_id = ?`,
+      )
+      .get(meterId) as Record<string, unknown> | undefined;
+    if (!row) {
+      return { hasActiveRun: false, run: null };
+    }
+    const summary = extractRunMetadataSummary(row);
+    const run: Record<string, unknown> = { ...row, ...summary };
+    delete run.metadata_json;
+    return { hasActiveRun: true, run };
+  }
+
+  dashboard(
+    meterId: string,
+    requestedRunId?: string,
+    scope: SimulationScope = "operational",
+  ): DashboardSnapshot {
     const selectedRun = requestedRunId
-      ? this.#database
-          .prepare("SELECT * FROM simulation_runs WHERE run_id = ? AND meter_id = ?")
-          .get(requestedRunId, meterId)
-      : this.#database
-          .prepare(
-            `SELECT r.* FROM simulation_runs r
-             JOIN active_simulation_runs a ON a.run_id = r.run_id
-             WHERE a.meter_id = ?`,
-          )
-          .get(meterId);
+      ? scope === "viewer"
+        ? this.#database
+            .prepare(
+              `SELECT r.* FROM simulation_runs r
+               LEFT JOIN active_simulation_runs a ON a.meter_id = r.meter_id
+               WHERE r.run_id = ? AND r.meter_id = ?
+                 AND (r.scope = 'viewer' OR a.viewer_run_id = r.run_id)`,
+            )
+            .get(requestedRunId, meterId)
+        : this.#database
+            .prepare(
+              "SELECT * FROM simulation_runs WHERE run_id = ? AND meter_id = ? AND scope = 'operational'",
+            )
+            .get(requestedRunId, meterId)
+      : scope === "viewer"
+        ? this.#database
+            .prepare(
+              `SELECT r.* FROM simulation_runs r
+               JOIN active_simulation_runs a ON a.viewer_run_id = r.run_id
+               WHERE a.meter_id = ?`,
+            )
+            .get(meterId)
+        : this.#database
+            .prepare(
+              `SELECT r.* FROM simulation_runs r
+               JOIN active_simulation_runs a ON a.run_id = r.run_id
+               WHERE a.meter_id = ?`,
+            )
+            .get(meterId);
     if (selectedRun) {
       const rawRun = selectedRun as Record<string, unknown>;
       const summary = extractRunMetadataSummary(rawRun);
@@ -1000,14 +1347,42 @@ export class MeterDatabase {
            LIMIT 1000`,
         )
         .all(runId) as Array<Record<string, unknown>>;
-      const billingRow = this.#database
-        .prepare(
-          `SELECT * FROM billing_snapshots WHERE run_id = ?
-           ORDER BY calculated_at DESC LIMIT 1`,
-        )
-        .get(runId) as Record<string, unknown> | undefined;
-      const meter = this.#database.prepare("SELECT * FROM meters WHERE id = ?").get(meterId) as
-        MeterRow | undefined;
+
+      const selectedBilling = this.#database
+        .prepare("SELECT tariff_id FROM run_billing_selections WHERE scope = ? AND run_id = ?")
+        .get(scope, runId) as { tariff_id: string } | undefined;
+      const billingRow = (
+        selectedBilling
+          ? this.#database
+              .prepare("SELECT * FROM billing_snapshots WHERE run_id = ? AND tariff_id = ?")
+              .get(runId, selectedBilling.tariff_id)
+          : this.#database
+              .prepare(
+                `SELECT * FROM billing_snapshots WHERE run_id = ?
+                 ORDER BY calculated_at DESC LIMIT 1`,
+              )
+              .get(runId)
+      ) as Record<string, unknown> | undefined;
+
+      const meter: MeterRow | undefined =
+        scope === "viewer"
+          ? measurement
+            ? {
+                id: meterId,
+                relay_state: Number(measurement.relay_closed) === 1 ? "energized" : "deenergized",
+                grid_state: Number(measurement.meter_status) === 4 ? "unavailable" : "available",
+                overload_active: Number(measurement.overload_warning) === 1 ? 1 : 0,
+                last_simulation_time: Number(measurement.minute ?? 0) / 60,
+                updated_at:
+                  typeof measurement.measured_at === "string"
+                    ? measurement.measured_at
+                    : typeof run.imported_at === "string"
+                      ? run.imported_at
+                      : "",
+              }
+            : undefined
+          : (this.#database.prepare("SELECT * FROM meters WHERE id = ?").get(meterId) as
+              MeterRow | undefined);
       const billing = billingRow
         ? {
             ...billingRow,
@@ -1041,6 +1416,16 @@ export class MeterDatabase {
         ...(billing ? { billing } : {}),
       };
     }
+
+    if (scope === "viewer") {
+      const hasAnySimulation = this.#database
+        .prepare("SELECT 1 FROM simulation_runs WHERE meter_id = ? LIMIT 1")
+        .get(meterId);
+      if (hasAnySimulation) {
+        return { meter: undefined, measurement: undefined, energy: undefined, events: [] };
+      }
+    }
+
     const meter = this.#database.prepare("SELECT * FROM meters WHERE id = ?").get(meterId) as
       MeterRow | undefined;
     const measurement = this.#database
@@ -1340,7 +1725,7 @@ export class MeterDatabase {
   listAudit(limit = 100): Array<Record<string, unknown>> {
     const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
     return this.#database
-      .prepare("SELECT * FROM audit_events ORDER BY occurred_at DESC LIMIT ?")
+      .prepare("SELECT * FROM audit_events ORDER BY occurred_at DESC, rowid DESC LIMIT ?")
       .all(safeLimit);
   }
 

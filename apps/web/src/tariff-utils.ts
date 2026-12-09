@@ -1,3 +1,5 @@
+import { istanbulCalendarDate, isTariffStartDateInPast } from "@akilli-sayac/contracts/tariff-soc";
+
 export interface TariffTaxItem {
   code: string;
   rateBasisPoints: number;
@@ -53,9 +55,11 @@ export type TariffFieldErrors = Partial<Record<TariffFieldErrorKey, string>> & {
 
 const MICROLIRA_PER_LIRA = 1_000_000n;
 const MAX_SAFE_MICROLIRA = BigInt(Number.MAX_SAFE_INTEGER);
-const TURKEY_OFFSET_MS = 180 * 60_000;
 const DECIMAL_PATTERN = /^(\d+)(?:[.,](\d+))?$/;
 const TAX_CODE_PATTERN = /^[A-Z0-9_]{2,32}$/;
+
+export const TARIFF_START_DATE_IN_PAST_MESSAGE =
+  "Yeni tarifeler geçmiş bir tarihten itibaren geçerli olacak şekilde oluşturulamaz.";
 
 /** Generates an RFC 4122 v4 UUID using Web Crypto when available. */
 export function generateTariffUuid(): string {
@@ -74,13 +78,9 @@ export function generateTariffUuid(): string {
   throw new Error("Secure random UUID generator is unavailable");
 }
 
-/** Returns the current calendar date (`YYYY-MM-DD`) in Turkey time (+03:00). */
+/** Returns the current calendar date (`YYYY-MM-DD`) in Turkey time (`Europe/Istanbul`). */
 export function todayTurkeyDateString(now = new Date()): string {
-  const shifted = new Date(now.getTime() + TURKEY_OFFSET_MS);
-  const yyyy = String(shifted.getUTCFullYear()).padStart(4, "0");
-  const mm = String(shifted.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(shifted.getUTCDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
+  return istanbulCalendarDate(now);
 }
 
 /** Creates an empty tariff form draft with a fresh UUID and today's +03:00 date. */
@@ -295,6 +295,7 @@ export function parseTaxPercentToBasisPoints(
 /** Validates a tariff form draft against the backend `tariffConfigSchema` rules and builds the payload. */
 export function validateTariffDraft(
   draft: TariffFormDraft,
+  now: Date = new Date(),
 ):
   | { ok: true; payload: TariffItem }
   | { ok: false; fieldErrors: TariffFieldErrors; formError: string } {
@@ -320,8 +321,13 @@ export function validateTariffDraft(
   if (!distribution.ok) fieldErrors.distributionTlPerKwh = distribution.error;
 
   const validFrom = parseValidityInput(draft.validFrom);
+  let validFromNotPast = false;
   if (!validFrom.ok) {
     fieldErrors.validFrom = validFrom.error;
+  } else if (isTariffStartDateInPast(validFrom.iso, now)) {
+    fieldErrors.validFrom = TARIFF_START_DATE_IN_PAST_MESSAGE;
+  } else {
+    validFromNotPast = true;
   }
 
   let validUntilIso: string | undefined;
@@ -368,7 +374,8 @@ export function validateTariffDraft(
     !t2.ok ||
     !t3.ok ||
     !distribution.ok ||
-    !validFrom.ok
+    !validFrom.ok ||
+    !validFromNotPast
   ) {
     return {
       ok: false,

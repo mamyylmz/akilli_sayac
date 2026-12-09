@@ -59,6 +59,41 @@ export function tariffPeriodLabel(period: TariffPeriodKey): string {
   return "Gece";
 }
 
+const ISTANBUL_OFFSET_MS = 180 * 60_000;
+
+/**
+ * Returns the `YYYY-MM-DD` calendar date in `Europe/Istanbul` (UTC+03:00 year-round).
+ */
+export function istanbulCalendarDate(input: Date | number | string = new Date()): string {
+  const ms =
+    input instanceof Date ? input.getTime() : typeof input === "number" ? input : Date.parse(input);
+  if (!Number.isFinite(ms)) {
+    throw new RangeError("Invalid date value for Istanbul calendar conversion");
+  }
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Istanbul",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(ms));
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+  if (year && month && day) {
+    return `${year}-${month}-${day}`;
+  }
+  const shifted = new Date(ms + ISTANBUL_OFFSET_MS);
+  return `${String(shifted.getUTCFullYear()).padStart(4, "0")}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
+}
+
+/**
+ * Returns `true` when `validFromIso` falls on a calendar day strictly before `now`
+ * in `Europe/Istanbul` (`00:00+03:00` on today's date is NOT in the past).
+ */
+export function isTariffStartDateInPast(validFromIso: string, now: Date = new Date()): boolean {
+  return istanbulCalendarDate(validFromIso) < istanbulCalendarDate(now);
+}
+
 export interface SocSampleInput {
   /** Minute offset within the day (`0 <= minute < 1440`). */
   minute: number;

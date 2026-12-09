@@ -5,6 +5,7 @@ import {
   formatBasisPointsPercent,
   formatMicroliraAsTlPerKwh,
   isTariffValidForDay,
+  todayTurkeyDateString,
 } from "./tariff-utils";
 
 interface TariffManagementPanelProps {
@@ -26,6 +27,9 @@ export function TariffManagementPanel({
     tariffs,
     loadingTariffs,
     creatingTariff,
+    editingTariffList,
+    confirmDeleteTariffId,
+    deletingTariffId,
     calculatingBillTariffId,
     tariffDraft,
     tariffFieldErrors,
@@ -34,7 +38,8 @@ export function TariffManagementPanel({
     selectedRunId,
   } = state;
 
-  const isBusy = creatingTariff || calculatingBillTariffId !== undefined;
+  const isBusy =
+    creatingTariff || calculatingBillTariffId !== undefined || deletingTariffId !== undefined;
 
   useEffect(() => {
     if (!showTariffPanel || session?.role !== "admin") return;
@@ -112,18 +117,30 @@ export function TariffManagementPanel({
               <div>
                 <h3 id="tariff-list-heading">Mevcut tarifeler</h3>
                 <p className="field-hint">
-                  Kayıtlı tarife tanımları (TRY · TL/kWh). Yalnızca faturalandırma snapshot’ında
-                  doğrulanan tarife aktif olarak işaretlenir.
+                  {editingTariffList
+                    ? "Liste düzenleme modu açık. Kaldırmak istediğiniz tarifeyi seçip onaylayın; geçmiş fatura kayıtları korunur."
+                    : "Kayıtlı tarife tanımları (TRY · TL/kWh). Yalnızca faturalandırma snapshot’ında doğrulanan tarife aktif olarak işaretlenir."}
                 </p>
               </div>
-              <button
-                type="button"
-                className="btn-secondary btn-compact"
-                onClick={() => void controller.loadTariffs()}
-                disabled={loadingTariffs || isBusy}
-              >
-                {loadingTariffs ? "Yükleniyor…" : "Listeyi yenile"}
-              </button>
+              <div className="tariff-list-actions">
+                <button
+                  type="button"
+                  className={editingTariffList ? "btn-compact" : "btn-secondary btn-compact"}
+                  onClick={() => controller.toggleTariffEditMode()}
+                  disabled={loadingTariffs || isBusy}
+                  aria-pressed={editingTariffList}
+                >
+                  {editingTariffList ? "Düzenlemeyi Bitir" : "Listeyi Düzenle"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  onClick={() => void controller.loadTariffs()}
+                  disabled={loadingTariffs || isBusy}
+                >
+                  {loadingTariffs ? "Yükleniyor…" : "Listeyi yenile"}
+                </button>
+              </div>
             </div>
 
             {loadingTariffs && tariffs.length === 0 ? (
@@ -137,6 +154,8 @@ export function TariffManagementPanel({
                     activeBillingTariffId !== undefined && item.id === activeBillingTariffId;
                   const validForSelectedRun = isTariffValidForDay(item, activeRunDay);
                   const isCalculatingThis = calculatingBillTariffId === item.id;
+                  const isConfirmingDelete = confirmDeleteTariffId === item.id;
+                  const isDeletingThis = deletingTariffId === item.id;
 
                   return (
                     <article
@@ -159,7 +178,37 @@ export function TariffManagementPanel({
                           <span className="tariff-card-id tabular">{item.id}</span>
                         </div>
 
-                        {selectedRunId && !isActiveBillTariff ? (
+                        {editingTariffList ? (
+                          isConfirmingDelete ? (
+                            <div className="tariff-confirm-actions">
+                              <button
+                                type="button"
+                                className="btn-danger-outline btn-compact"
+                                disabled={isBusy}
+                                onClick={() => void controller.deleteTariff(item.id)}
+                              >
+                                {isDeletingThis ? "Kaldırılıyor…" : "Kaldırmayı onayla"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary btn-compact"
+                                disabled={isBusy}
+                                onClick={() => controller.cancelDeleteTariff()}
+                              >
+                                Vazgeç
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-danger-outline btn-compact"
+                              disabled={isBusy}
+                              onClick={() => controller.requestDeleteTariff(item.id)}
+                            >
+                              {isDeletingThis ? "Kaldırılıyor…" : "Kaldır"}
+                            </button>
+                          )
+                        ) : selectedRunId && !isActiveBillTariff ? (
                           <button
                             type="button"
                             className="btn-secondary btn-compact"
@@ -375,7 +424,7 @@ export function TariffManagementPanel({
                   <input
                     id="tariff-valid-from"
                     type="text"
-                    placeholder="YYYY-AA-GG (ör. 2026-12-09)"
+                    placeholder={`YYYY-AA-GG (en erken ${todayTurkeyDateString()})`}
                     value={tariffDraft.validFrom}
                     onChange={(event) =>
                       controller.updateTariffDraft({ validFrom: event.target.value })
@@ -383,10 +432,15 @@ export function TariffManagementPanel({
                     disabled={creatingTariff}
                     aria-invalid={tariffFieldErrors.validFrom ? true : undefined}
                     aria-describedby={
-                      tariffFieldErrors.validFrom ? "tariff-valid-from-error" : undefined
+                      tariffFieldErrors.validFrom
+                        ? "tariff-valid-from-error"
+                        : "tariff-valid-from-hint"
                     }
                     required
                   />
+                  <span id="tariff-valid-from-hint" className="field-hint">
+                    Bugün ({todayTurkeyDateString()}) veya gelecekteki bir tarih olmalıdır.
+                  </span>
                   {tariffFieldErrors.validFrom ? (
                     <span id="tariff-valid-from-error" className="field-error">
                       {tariffFieldErrors.validFrom}

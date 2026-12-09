@@ -149,11 +149,11 @@ describe("HAN UX & Simulation Management API", () => {
       expect(body.executedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+03:00$/);
       createdRunIds.push(body.runId);
 
-      // Verify dashboard + SOC averages update cleanly per runId and are immune to chart resolution
+      // Verify dashboard + SOC averages update cleanly per runId and are immune to chart resolution (operational scope)
       const dashRes = await app.inject({
         method: "GET",
         url: `/api/v1/dashboard?runId=${encodeURIComponent(body.runId)}`,
-        headers: { authorization: `Bearer ${viewerToken}` },
+        headers: { authorization: `Bearer ${operatorToken}` },
       });
       expect(dashRes.statusCode).toBe(200);
       const dashBody = dashRes.json<{
@@ -179,7 +179,7 @@ describe("HAN UX & Simulation Management API", () => {
         const seriesRes = await app.inject({
           method: "GET",
           url: `/api/v1/simulation-runs/${encodeURIComponent(body.runId)}/measurements?bucketMinutes=${bucketMinutes}`,
-          headers: { authorization: `Bearer ${viewerToken}` },
+          headers: { authorization: `Bearer ${operatorToken}` },
         });
         expect(seriesRes.statusCode).toBe(200);
         expect(seriesRes.json<{ measurements: unknown[] }>().measurements.length).toBe(
@@ -191,20 +191,40 @@ describe("HAN UX & Simulation Management API", () => {
       const dashAfterRes = await app.inject({
         method: "GET",
         url: `/api/v1/dashboard?runId=${encodeURIComponent(body.runId)}`,
-        headers: { authorization: `Bearer ${viewerToken}` },
+        headers: { authorization: `Bearer ${operatorToken}` },
       });
       expect(
         dashAfterRes.json<{ batterySoc: { daily: { averagePercent: number } } }>().batterySoc.daily
           .averagePercent,
       ).toBe(dailySocByRunId.get(body.runId));
+
+      // Viewer scope remains completely isolated from operational runs
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: `/api/v1/dashboard?runId=${encodeURIComponent(body.runId)}`,
+            headers: { authorization: `Bearer ${viewerToken}` },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: `/api/v1/simulation-runs/${encodeURIComponent(body.runId)}/measurements?bucketMinutes=15`,
+            headers: { authorization: `Bearer ${viewerToken}` },
+          })
+        ).statusCode,
+      ).toBe(403);
     }
 
-    // All 4 unique runs exist in DB
+    // All 4 unique runs exist in operational scope; Viewer sees 0 operational runs
     expect(new Set(createdRunIds).size).toBe(4);
     const runsRes = await app.inject({
       method: "GET",
       url: "/api/v1/simulation-runs",
-      headers: { authorization: `Bearer ${viewerToken}` },
+      headers: { authorization: `Bearer ${operatorToken}` },
     });
     expect(runsRes.statusCode).toBe(200);
     const runsBody = runsRes.json<{
@@ -212,7 +232,15 @@ describe("HAN UX & Simulation Management API", () => {
     }>();
     expect(runsBody.runs).toHaveLength(4);
     expect(runsBody.runs.every((run) => run.source_kind === "synthetic")).toBe(true);
-    expect(database.listSimulationRuns("SIM-0001")).toHaveLength(4);
+    expect(database.listSimulationRuns("SIM-0001", "operational")).toHaveLength(4);
+
+    const viewerRunsRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/simulation-runs",
+      headers: { authorization: `Bearer ${viewerToken}` },
+    });
+    expect(viewerRunsRes.statusCode).toBe(200);
+    expect(viewerRunsRes.json<{ runs: unknown[] }>().runs).toEqual([]);
   });
 
   it("discovers import directory packages and distinguishes MATLAB exports from synthetic runs", async () => {
@@ -294,7 +322,7 @@ describe("HAN UX & Simulation Management API", () => {
     const dashRes = await app.inject({
       method: "GET",
       url: "/api/v1/dashboard",
-      headers: { authorization: `Bearer ${viewerToken}` },
+      headers: { authorization: `Bearer ${operatorToken}` },
     });
     expect(dashRes.statusCode).toBe(200);
     const dash = dashRes.json<{

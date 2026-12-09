@@ -1129,7 +1129,9 @@ button.btn-danger-outline:disabled {
 }
 
 /* Billing Header & Admin Tariff Management Modal */
-.billing-header-actions {
+.billing-header-actions,
+.tariff-list-actions,
+.tariff-confirm-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;

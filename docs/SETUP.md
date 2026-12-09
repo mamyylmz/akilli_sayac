@@ -228,3 +228,20 @@ curl -sS http://127.0.0.1:3000/api/v1/control-commands/$CMD_ID \
 ```
 
 > **Not:** `scripts/simulink-relay-consumer.mjs` yalnızca MATLAB olmayan yazılım testleri için imzasız emülatördür; üretim yapılandırmasında (`AKILLI_SAYAC_RELAY_ACK_HMAC_KEY_HEX` aktifken) komutları `applied` durumuna geçiremez.
+
+---
+
+## 6. CMD / Terminal Üzerinden Bağımsız Viewer Simülasyon Kontrolü
+
+API sunucusu ve HAN Web arayüzü çalışırken, **Windows CMD** veya **WSL/Linux** terminalinden yalnızca Viewer kapsamını güncelleyen CLI komutlarını kullanabilirsiniz (Operator/Admin ekranlarındaki aktif simülasyon etkilenmez; `.env` içindeki `admin` belirteci otomatik kullanılır):
+
+```cmd
+pnpm viewer:scenarios
+pnpm viewer:status
+pnpm viewer:run demonstration
+pnpm viewer:run overload_protection
+pnpm viewer:run grid_outage_voltage
+pnpm viewer:run normal_day
+```
+
+Birden fazla `admin` kaydı varsa açık seçim için `AKILLI_SAYAC_VIEWER_CLI_ACTOR_ID` ortam değişkenini veya `--actor <actorId>` bayrağını kullanın. Tarayıcıdaki Viewer oturumu yeni çalıştırmayı otomatik olarak yaklaşık 2,5 saniye içinde yeniler.

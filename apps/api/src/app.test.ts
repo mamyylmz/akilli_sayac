@@ -430,7 +430,7 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
   const viewerHeaders = { authorization: `Bearer ${viewerToken}` };
   const adminHeaders = { authorization: `Bearer ${adminToken}` };
 
-  function createIsolatedRbacApp() {
+  function createIsolatedRbacApp(options: { now?: () => Date } = {}) {
     const dir = mkdtempSync(join(tmpdir(), "akilli-rbac-"));
     tempDirs.push(dir);
     const dbPath = join(dir, "rbac.sqlite");
@@ -447,14 +447,17 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
       expectedMeterId: "SIM-0001",
       hmacKey,
       allowedOrigins: ["http://127.0.0.1:5173"],
+      ...(options.now ? { now: options.now } : {}),
     });
     openApps.push(app);
     const rawDb = new DatabaseSync(dbPath, { readOnly: true });
-    return { app, database, rawDb };
+    return { app, database, rawDb, dbPath };
   }
 
   it("enforces viewer read-only contract and operator/admin write permissions", async () => {
-    const { app, database, rawDb } = createIsolatedRbacApp();
+    const { app, database, rawDb } = createIsolatedRbacApp({
+      now: () => new Date("2026-01-01T10:00:00+03:00"),
+    });
     try {
       // Seed two runs as operator
       const firstRunRes = await app.inject({
@@ -632,10 +635,30 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
         ).count,
       ).toBe(snapshotsBeforeViewer);
 
-      // Viewer CAN read dashboard, existing billing snapshot, runs, measurements, tariffs
-      const viewerDash = await app.inject({
+      // Viewer cannot access operational runId directly (403); Viewer CAN read its own viewer-scoped run, tariffs, and measurements read-only
+      const viewerOperationalAttempt = await app.inject({
         method: "GET",
         url: `/api/v1/dashboard?runId=${run1}`,
+        headers: viewerHeaders,
+      });
+      expect(viewerOperationalAttempt.statusCode).toBe(403);
+
+      const viewerSeed = await app.inject({
+        method: "POST",
+        url: "/api/v1/viewer/simulation-runs",
+        headers: adminHeaders,
+        payload: { scenario: "normal_day", day: "2026-12-01" },
+      });
+      expect(viewerSeed.statusCode).toBe(201);
+      const viewerRunId = viewerSeed.json<{ runId: string }>().runId;
+
+      const snapshotsAfterViewerSeed = (
+        rawDb.prepare("SELECT COUNT(*) AS count FROM billing_snapshots").get() as { count: number }
+      ).count;
+
+      const viewerDash = await app.inject({
+        method: "GET",
+        url: `/api/v1/dashboard?runId=${viewerRunId}`,
         headers: viewerHeaders,
       });
       expect(viewerDash.statusCode).toBe(200);
@@ -649,7 +672,7 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
             count: number;
           }
         ).count,
-      ).toBe(snapshotsBeforeViewer);
+      ).toBe(snapshotsAfterViewerSeed);
       expect(
         (await app.inject({ method: "GET", url: "/api/v1/tariffs", headers: viewerHeaders }))
           .statusCode,
@@ -726,13 +749,22 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
     }
   });
 
-  it("enforces tariff validation, duplicate ID rejection, period validity, and preserves prior billing snapshots", async () => {
-    const { app, rawDb } = createIsolatedRbacApp();
+  it("enforces tariff validation, past-start-date rejection, delete/archive policy, repeated A->B->A->C->B billing transitions, and restart persistence", async () => {
+    const fixedClock = new Date("2026-12-01T23:50:00+03:00");
+    const { app, rawDb, dbPath } = createIsolatedRbacApp({ now: () => fixedClock });
     try {
       // Unauthenticated requests to tariff endpoints return 401
       expect((await app.inject({ method: "GET", url: "/api/v1/tariffs" })).statusCode).toBe(401);
       expect(
         (await app.inject({ method: "POST", url: "/api/v1/tariffs", payload: {} })).statusCode,
+      ).toBe(401);
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: `/api/v1/tariffs/${DEFAULT_DEMO_TARIFF_ID}`,
+          })
+        ).statusCode,
       ).toBe(401);
 
       // Seed a simulation run on 2026-12-05 (gets default demo tariff billing snapshot)
@@ -750,7 +782,7 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
         .get(runId, DEFAULT_DEMO_TARIFF_ID) as Record<string, unknown>;
       expect(defaultSnapshotBefore).toBeDefined();
 
-      // Reject negative / non-integer / invalid period range tariffs with 400
+      // Reject negative / invalid period range tariffs with 400
       expect(
         (
           await app.inject({
@@ -789,6 +821,43 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
           })
         ).statusCode,
       ).toBe(400);
+
+      // REQ-002: Past start date in Europe/Istanbul is rejected with 422 TARIFF_START_DATE_IN_PAST and writes no tariff/audit
+      const tariffCountBeforePast = (
+        rawDb.prepare("SELECT COUNT(*) AS count FROM tariff_configs").get() as { count: number }
+      ).count;
+      const auditCountBeforePast = (
+        rawDb
+          .prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'tariff.created'")
+          .get() as { count: number }
+      ).count;
+      const pastTariffRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/tariffs",
+        headers: adminHeaders,
+        payload: {
+          id: randomUUID(),
+          name: "Dünün Tarifesi",
+          currency: "TRY",
+          validFrom: "2026-11-30T23:59:59+03:00",
+          demonstration: true,
+          pricesMicroliraPerKWh: { t1: 100, t2: 100, t3: 100, distribution: 100 },
+          taxes: [],
+        },
+      });
+      expect(pastTariffRes.statusCode).toBe(422);
+      expect(pastTariffRes.json()).toMatchObject({ error: "TARIFF_START_DATE_IN_PAST" });
+      expect(
+        (rawDb.prepare("SELECT COUNT(*) AS count FROM tariff_configs").get() as { count: number })
+          .count,
+      ).toBe(tariffCountBeforePast);
+      expect(
+        (
+          rawDb
+            .prepare("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'tariff.created'")
+            .get() as { count: number }
+        ).count,
+      ).toBe(auditCountBeforePast);
 
       // Create valid future tariff (not valid for 2026-12-05)
       const futureTariffId = randomUUID();
@@ -836,12 +905,15 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
       expect(dupTariffRes.statusCode).toBe(409);
 
       // Existing billing snapshot is unchanged after creating new tariffs
-      const snapshotCountAfterCreate = (
-        rawDb.prepare("SELECT COUNT(*) AS count FROM billing_snapshots").get() as { count: number }
-      ).count;
-      expect(snapshotCountAfterCreate).toBe(1);
+      expect(
+        (
+          rawDb.prepare("SELECT COUNT(*) AS count FROM billing_snapshots").get() as {
+            count: number;
+          }
+        ).count,
+      ).toBe(1);
 
-      // Applying future tariff to 2026-12-05 run fails with 422 TARIFF_NOT_VALID_FOR_PERIOD
+      // Applying future tariff to 2026-12-05 run fails with 422 TARIFF_NOT_VALID_FOR_PERIOD and preserves active tariff
       const invalidPeriodBill = await app.inject({
         method: "POST",
         url: `/api/v1/simulation-runs/${runId}/bills`,
@@ -851,40 +923,65 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
       expect(invalidPeriodBill.statusCode).toBe(422);
       expect(invalidPeriodBill.json()).toMatchObject({ error: "TARIFF_NOT_VALID_FOR_PERIOD" });
 
-      // Create tariff valid for 2026-12-05 and apply it explicitly
-      const validTariffId = randomUUID();
-      const validTariffRes = await app.inject({
-        method: "POST",
-        url: "/api/v1/tariffs",
-        headers: adminHeaders,
-        payload: {
-          id: validTariffId,
-          name: "2026 Aralık Tarifesi",
-          currency: "TRY",
-          validFrom: "2026-12-01T00:00:00+03:00",
-          validUntil: "2026-12-31T00:00:00+03:00",
-          demonstration: true,
-          pricesMicroliraPerKWh: {
-            t1: 2_750_000,
-            t2: 3_900_000,
-            t3: 1_600_000,
-            distribution: 1_100_000,
+      // Create two valid tariffs for today (2026-12-01T00:00:00+03:00 accepted even at 23:50+03:00)
+      const tariffBId = randomUUID();
+      const tariffCId = randomUUID();
+      for (const [id, name, t1] of [
+        [tariffBId, "2026 Aralık Tarifesi B", 2_750_000],
+        [tariffCId, "2026 Aralık Tarifesi C", 3_250_000],
+      ] as const) {
+        const res = await app.inject({
+          method: "POST",
+          url: "/api/v1/tariffs",
+          headers: adminHeaders,
+          payload: {
+            id,
+            name,
+            currency: "TRY",
+            validFrom: "2026-12-01T00:00:00+03:00",
+            validUntil: "2026-12-31T00:00:00+03:00",
+            demonstration: true,
+            pricesMicroliraPerKWh: {
+              t1,
+              t2: 3_900_000,
+              t3: 1_600_000,
+              distribution: 1_100_000,
+            },
+            taxes: [{ code: "KDV", rateBasisPoints: 2_000 }],
           },
-          taxes: [{ code: "KDV", rateBasisPoints: 2_000 }],
-        },
-      });
-      expect(validTariffRes.statusCode).toBe(201);
+        });
+        expect(res.statusCode).toBe(201);
+      }
 
-      const newBillRes = await app.inject({
-        method: "POST",
-        url: `/api/v1/simulation-runs/${runId}/bills`,
-        headers: adminHeaders,
-        payload: { tariffId: validTariffId },
-      });
-      expect(newBillRes.statusCode).toBe(200);
+      // REQ-003: Repeated transitions A -> B -> A -> C -> B on same run
+      for (const targetTariffId of [tariffBId, DEFAULT_DEMO_TARIFF_ID, tariffCId, tariffBId]) {
+        const switchRes = await app.inject({
+          method: "POST",
+          url: `/api/v1/simulation-runs/${runId}/bills`,
+          headers: adminHeaders,
+          payload: { tariffId: targetTariffId },
+        });
+        expect(switchRes.statusCode).toBe(200);
+
+        const dash = await app.inject({
+          method: "GET",
+          url: `/api/v1/dashboard?runId=${runId}`,
+          headers: operatorHeaders,
+        });
+        expect(dash.statusCode).toBe(200);
+        expect(dash.json<{ billing: { bill: { tariffId: string } } }>().billing.bill.tariffId).toBe(
+          targetTariffId,
+        );
+      }
+
+      // Exactly 3 billing_snapshots rows exist (no duplicate snapshots created on repeat selection)
       expect(
-        newBillRes.json<{ bill: { tariffId: string; totalMicrolira: number } }>().bill.tariffId,
-      ).toBe(validTariffId);
+        (
+          rawDb.prepare("SELECT COUNT(*) AS count FROM billing_snapshots").get() as {
+            count: number;
+          }
+        ).count,
+      ).toBe(3);
 
       // Prior default billing snapshot row remains completely intact
       const defaultSnapshotAfter = rawDb
@@ -892,16 +989,149 @@ describe("RBAC permissions and write protections (SEC-001, SEC-002)", () => {
         .get(runId, DEFAULT_DEMO_TARIFF_ID) as Record<string, unknown>;
       expect(defaultSnapshotAfter).toEqual(defaultSnapshotBefore);
 
-      // Dashboard reflects the newly calculated bill
-      const dashAfter = await app.inject({
+      // Failed out-of-period transition preserves previous active tariff (tariffBId)
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: `/api/v1/simulation-runs/${runId}/bills`,
+            headers: adminHeaders,
+            payload: { tariffId: futureTariffId },
+          })
+        ).statusCode,
+      ).toBe(422);
+      const dashAfterFail = await app.inject({
         method: "GET",
         url: `/api/v1/dashboard?runId=${runId}`,
-        headers: viewerHeaders,
+        headers: operatorHeaders,
       });
-      expect(dashAfter.statusCode).toBe(200);
       expect(
-        dashAfter.json<{ billing: { bill: { tariffId: string } } }>().billing.bill.tariffId,
-      ).toBe(validTariffId);
+        dashAfterFail.json<{ billing: { bill: { tariffId: string } } }>().billing.bill.tariffId,
+      ).toBe(tariffBId);
+
+      // REQ-001: Tariff deletion / archiving & RBAC checks
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: `/api/v1/tariffs/${futureTariffId}`,
+            headers: viewerHeaders,
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: `/api/v1/tariffs/${futureTariffId}`,
+            headers: operatorHeaders,
+          })
+        ).statusCode,
+      ).toBe(403);
+
+      // Protected: default tariff & currently active tariff (tariffBId) cannot be removed
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: `/api/v1/tariffs/${DEFAULT_DEMO_TARIFF_ID}`,
+            headers: adminHeaders,
+          })
+        ).statusCode,
+      ).toBe(409);
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: `/api/v1/tariffs/${tariffBId}`,
+            headers: adminHeaders,
+          })
+        ).statusCode,
+      ).toBe(409);
+
+      // Unused futureTariffId is physically deleted
+      const delUnused = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/tariffs/${futureTariffId}`,
+        headers: adminHeaders,
+      });
+      expect(delUnused.statusCode).toBe(200);
+      expect(delUnused.json()).toMatchObject({ removed: true, action: "deleted" });
+      expect(
+        rawDb.prepare("SELECT id FROM tariff_configs WHERE id = ?").get(futureTariffId),
+      ).toBeUndefined();
+
+      // Previously billed but currently inactive tariffCId is archived (billing_snapshots kept intact)
+      const delUsed = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/tariffs/${tariffCId}`,
+        headers: adminHeaders,
+      });
+      expect(delUsed.statusCode).toBe(200);
+      expect(delUsed.json()).toMatchObject({ removed: true, action: "archived" });
+      expect(
+        (
+          rawDb
+            .prepare("SELECT COUNT(*) AS count FROM billing_snapshots WHERE tariff_id = ?")
+            .get(tariffCId) as { count: number }
+        ).count,
+      ).toBe(1);
+
+      // Archived tariff disappears from list and cannot be selected for new billing
+      const listAfterArchive = await app.inject({
+        method: "GET",
+        url: "/api/v1/tariffs",
+        headers: adminHeaders,
+      });
+      expect(
+        listAfterArchive
+          .json<{ tariffs: Array<{ id: string }> }>()
+          .tariffs.some((item) => item.id === tariffCId),
+      ).toBe(false);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: `/api/v1/simulation-runs/${runId}/bills`,
+            headers: adminHeaders,
+            payload: { tariffId: tariffCId },
+          })
+        ).statusCode,
+      ).toBe(409);
+
+      // Not found tariff returns 404
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: `/api/v1/tariffs/${randomUUID()}`,
+            headers: adminHeaders,
+          })
+        ).statusCode,
+      ).toBe(404);
+
+      // Simulated server restart: reopening the same SQLite DB preserves active billing selection (tariffBId)
+      const reopenedDb = new MeterDatabase(dbPath);
+      openDatabases.push(reopenedDb);
+      const reopenedApp = buildApp({
+        database: reopenedDb,
+        auth: new LocalTokenAuth([
+          { actorId: "viewer-1", role: "viewer", token: viewerToken },
+          { actorId: "operator-1", role: "operator", token: operatorToken },
+          { actorId: "admin-1", role: "admin", token: adminToken },
+        ]),
+        expectedMeterId: "SIM-0001",
+        hmacKey,
+      });
+      openApps.push(reopenedApp);
+      const dashAfterRestart = await reopenedApp.inject({
+        method: "GET",
+        url: `/api/v1/dashboard?runId=${runId}`,
+        headers: operatorHeaders,
+      });
+      expect(
+        dashAfterRestart.json<{ billing: { bill: { tariffId: string } } }>().billing.bill.tariffId,
+      ).toBe(tariffBId);
     } finally {
       rawDb.close();
     }

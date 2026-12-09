@@ -9,6 +9,7 @@ import {
   amiEnvelopeSchema,
   commandResultSchema,
   controlCommandSchema,
+  isTariffStartDateInPast,
   signedAmiPacketSchema,
   type CommandResult,
   type ControlCommand,
@@ -20,10 +21,15 @@ import {
   type LocalTokenAuth,
   verifyAmiEnvelope,
 } from "@akilli-sayac/security";
-import { extractRunMetadataSummary, type MeterDatabase } from "./database.js";
+import {
+  extractRunMetadataSummary,
+  TariffArchivedError,
+  type MeterDatabase,
+  type SimulationScope,
+} from "./database.js";
 import { readLimitedImportFile } from "./file-import.js";
 import { generateSimulinkPackage, SYNTHETIC_SCENARIOS } from "./full-day-generator.js";
-import { installHttpSecurity, requirePermission } from "./http-security.js";
+import { installHttpSecurity, requireAdmin, requirePermission } from "./http-security.js";
 import { loadSimulinkImportPackage, SimulinkImportError } from "./simulink-import.js";
 import { FileRelaySimulatorAdapter, type SimulatorAdapter } from "./simulator-adapter.js";
 
@@ -40,6 +46,7 @@ export interface BuildAppOptions {
   importDirectory?: string;
   logger?: boolean;
   relaySyncIntervalMs?: number | undefined;
+  now?: (() => Date) | undefined;
 }
 
 function resultFor(
@@ -144,7 +151,89 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 
   app.get("/health", () => ({ status: "ok", service: "Akıllı Sayaç API" }));
 
-  let syntheticRunInFlight = false;
+  const nowProvider = options.now ?? (() => new Date());
+  let operationalSyntheticRunInFlight = false;
+  let viewerSyntheticRunInFlight = false;
+
+  const syntheticRunBodySchema = z
+    .object({
+      scenario: z.enum([
+        "demonstration",
+        "overload_protection",
+        "grid_outage_voltage",
+        "normal_day",
+      ]),
+      day: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .refine((value) => {
+          const parsed = new Date(`${value}T00:00:00Z`);
+          return Number.isFinite(parsed.getTime()) && parsed.toISOString().startsWith(value);
+        }, "Geçerli bir takvim günü (YYYY-AA-GG) giriniz")
+        .optional(),
+    })
+    .strict();
+
+  function runSyntheticPackageForScope(
+    body: z.infer<typeof syntheticRunBodySchema>,
+    actorId: string,
+    scope: SimulationScope,
+  ): { statusCode: number; body: Record<string, unknown> } {
+    const tempDir = mkdtempSync(join(tmpdir(), `akilli-sayac-${scope}-`));
+    try {
+      const executedAt = nowProvider();
+      const generated = generateSimulinkPackage({
+        ...(body.day ? { date: body.day } : {}),
+        meterId: options.expectedMeterId,
+        mode: "test",
+        scenario: body.scenario,
+        executedAt,
+        outputDir: tempDir,
+      });
+      const imported = loadSimulinkImportPackage(
+        tempDir,
+        generated.metaFileName,
+        options.expectedMeterId,
+      );
+      const result = options.database.ingestSimulinkPackage(imported, actorId, scope);
+      if (!result.inserted) {
+        return {
+          statusCode: 409,
+          body: {
+            error: "RUN_ALREADY_IMPORTED",
+            message: "Bu çalıştırma kimliği zaten kayıtlı",
+            runId: result.runId,
+          },
+        };
+      }
+      const summary = extractRunMetadataSummary({
+        source: imported.metadata.kaynak,
+        data_type: imported.metadata.veri_turu,
+        is_fixture: 0,
+        timezone: imported.metadata.saat_dilimi,
+        metadata_filename: imported.metadataFileName,
+        metadata_json: imported.metadataJson,
+      });
+      return {
+        statusCode: 201,
+        body: {
+          created: true,
+          scope,
+          runId: result.runId,
+          scenario: generated.scenario,
+          scenarioLabel: summary.scenario_label,
+          executedAt: summary.executed_at,
+          measurementCount: result.measurements,
+          eventCount: result.events,
+          dataSource: imported.metadata.kaynak,
+          sourceKind: summary.source_kind,
+          trustedPhysicalMeterData: false,
+        },
+      };
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
 
   app.get("/api/v1/session", { preHandler: requirePermission("meter:read") }, (request, reply) => {
     if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
@@ -166,102 +255,88 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     { preHandler: requirePermission("ami:import") },
     (request, reply) => {
       if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
-      if (syntheticRunInFlight) {
+      if (operationalSyntheticRunInFlight) {
         return reply.code(409).send({
           error: "OPERATION_IN_PROGRESS",
           message: "Başka bir sentetik test oluşturma işlemi devam ediyor",
         });
       }
-      const body = z
-        .object({
-          scenario: z.enum([
-            "demonstration",
-            "overload_protection",
-            "grid_outage_voltage",
-            "normal_day",
-          ]),
-          day: z
-            .string()
-            .regex(/^\d{4}-\d{2}-\d{2}$/)
-            .refine((value) => {
-              const parsed = new Date(`${value}T00:00:00Z`);
-              return Number.isFinite(parsed.getTime()) && parsed.toISOString().startsWith(value);
-            }, "Geçerli bir takvim günü (YYYY-AA-GG) giriniz")
-            .optional(),
-        })
-        .strict()
-        .parse(request.body);
-
-      syntheticRunInFlight = true;
-      const tempDir = mkdtempSync(join(tmpdir(), "akilli-sayac-synth-"));
+      const body = syntheticRunBodySchema.parse(request.body);
+      operationalSyntheticRunInFlight = true;
       try {
-        const executedAt = new Date();
-        const generated = generateSimulinkPackage({
-          ...(body.day ? { date: body.day } : {}),
-          meterId: options.expectedMeterId,
-          mode: "test",
-          scenario: body.scenario,
-          executedAt,
-          outputDir: tempDir,
-        });
-        const imported = loadSimulinkImportPackage(
-          tempDir,
-          generated.metaFileName,
-          options.expectedMeterId,
-        );
-        const result = options.database.ingestSimulinkPackage(imported, request.actor.actorId);
-        if (!result.inserted) {
-          return reply.code(409).send({
-            error: "RUN_ALREADY_IMPORTED",
-            message: "Bu çalıştırma kimliği zaten kayıtlı",
-            runId: result.runId,
-          });
-        }
-        const summary = extractRunMetadataSummary({
-          source: imported.metadata.kaynak,
-          data_type: imported.metadata.veri_turu,
-          is_fixture: 0,
-          timezone: imported.metadata.saat_dilimi,
-          metadata_filename: imported.metadataFileName,
-          metadata_json: imported.metadataJson,
-        });
-        return reply.code(201).send({
-          created: true,
-          runId: result.runId,
-          scenario: generated.scenario,
-          executedAt: summary.executed_at,
-          measurementCount: result.measurements,
-          eventCount: result.events,
-          dataSource: imported.metadata.kaynak,
-          sourceKind: summary.source_kind,
-          trustedPhysicalMeterData: false,
-        });
+        const result = runSyntheticPackageForScope(body, request.actor.actorId, "operational");
+        return reply.code(result.statusCode).send(result.body);
       } finally {
-        syntheticRunInFlight = false;
-        rmSync(tempDir, { recursive: true, force: true });
+        operationalSyntheticRunInFlight = false;
       }
     },
   );
 
-  app.get("/api/v1/dashboard", { preHandler: requirePermission("meter:read") }, (request) => {
-    const query = z
-      .object({
-        runId: z
-          .string()
-          .regex(/^SIM-[0-9]{4}-[0-9]{8}T[0-9]{6}-[0-9A-F]{8}$/)
-          .optional(),
-      })
-      .parse(request.query);
-    return {
-      dataStatus: "Simulated",
-      trustedPhysicalMeterData: false,
-      ...options.database.dashboard(options.expectedMeterId, query.runId),
-    };
+  app.get("/api/v1/viewer/simulation-status", { preHandler: requireAdmin() }, () => ({
+    meterId: options.expectedMeterId,
+    scope: "viewer",
+    ...options.database.getViewerSimulationStatus(options.expectedMeterId),
+  }));
+
+  app.post("/api/v1/viewer/simulation-runs", { preHandler: requireAdmin() }, (request, reply) => {
+    if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+    if (viewerSyntheticRunInFlight) {
+      return reply.code(409).send({
+        error: "OPERATION_IN_PROGRESS",
+        message: "Başka bir Viewer simülasyonu oluşturma işlemi devam ediyor",
+      });
+    }
+    const body = syntheticRunBodySchema.parse(request.body);
+    viewerSyntheticRunInFlight = true;
+    try {
+      const result = runSyntheticPackageForScope(body, request.actor.actorId, "viewer");
+      return reply.code(result.statusCode).send(result.body);
+    } finally {
+      viewerSyntheticRunInFlight = false;
+    }
   });
 
-  app.get("/api/v1/simulation-runs", { preHandler: requirePermission("meter:read") }, () => ({
-    runs: options.database.listSimulationRuns(options.expectedMeterId),
-  }));
+  app.get(
+    "/api/v1/dashboard",
+    { preHandler: requirePermission("meter:read") },
+    (request, reply) => {
+      const query = z
+        .object({
+          runId: z
+            .string()
+            .regex(/^SIM-[0-9]{4}-[0-9]{8}T[0-9]{6}-[0-9A-F]{8}$/)
+            .optional(),
+        })
+        .parse(request.query);
+      const scope: SimulationScope = request.actor?.role === "viewer" ? "viewer" : "operational";
+      if (
+        query.runId &&
+        !options.database.isRunAccessibleInScope(options.expectedMeterId, query.runId, scope)
+      ) {
+        if (scope === "viewer" && options.database.hasSimulationRun(query.runId)) {
+          return reply.code(403).send({
+            error: "SCOPE_FORBIDDEN",
+            message: "Viewer cannot access operational simulation runs",
+          });
+        }
+        return reply
+          .code(404)
+          .send({ error: "RUN_NOT_FOUND", message: "Simulation run was not found" });
+      }
+      return reply.code(200).send({
+        dataStatus: "Simulated",
+        trustedPhysicalMeterData: false,
+        ...options.database.dashboard(options.expectedMeterId, query.runId, scope),
+      });
+    },
+  );
+
+  app.get("/api/v1/simulation-runs", { preHandler: requirePermission("meter:read") }, (request) => {
+    const scope: SimulationScope = request.actor?.role === "viewer" ? "viewer" : "operational";
+    return {
+      runs: options.database.listSimulationRuns(options.expectedMeterId, scope),
+    };
+  });
 
   app.post(
     "/api/v1/simulation-runs/:runId/select",
@@ -287,7 +362,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   app.get(
     "/api/v1/simulation-runs/:runId/measurements",
     { preHandler: requirePermission("meter:read") },
-    (request) => {
+    (request, reply) => {
       const params = z.object({ runId: z.string().min(1).max(96) }).parse(request.params);
       const query = z
         .object({
@@ -298,14 +373,26 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
             .default(15),
         })
         .parse(request.query);
-      return {
+      const scope: SimulationScope = request.actor?.role === "viewer" ? "viewer" : "operational";
+      if (!options.database.isRunAccessibleInScope(options.expectedMeterId, params.runId, scope)) {
+        if (scope === "viewer" && options.database.hasSimulationRun(params.runId)) {
+          return reply.code(403).send({
+            error: "SCOPE_FORBIDDEN",
+            message: "Viewer cannot access operational simulation runs",
+          });
+        }
+        return reply
+          .code(404)
+          .send({ error: "RUN_NOT_FOUND", message: "Simulation run was not found" });
+      }
+      return reply.code(200).send({
         runId: params.runId,
         bucketMinutes: query.bucketMinutes,
         measurements: options.database.simulationSeries(
           params.runId,
           query.bucketMinutes as 1 | 15 | 60,
         ),
-      };
+      });
     },
   );
 
@@ -485,6 +572,13 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     (request, reply) => {
       if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
       const tariff = tariffConfigSchema.parse(request.body);
+      if (isTariffStartDateInPast(tariff.validFrom, nowProvider())) {
+        return reply.code(422).send({
+          error: "TARIFF_START_DATE_IN_PAST",
+          message:
+            "Yeni tarifeler geçmiş bir tarihten itibaren geçerli olacak şekilde oluşturulamaz.",
+        });
+      }
       if (!options.database.saveTariff(tariff, request.actor.actorId)) {
         return reply
           .code(409)
@@ -494,15 +588,52 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     },
   );
 
+  app.delete(
+    "/api/v1/tariffs/:tariffId",
+    { preHandler: requirePermission("tariff:manage") },
+    (request, reply) => {
+      if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+      const params = z.object({ tariffId: z.string().uuid() }).parse(request.params);
+      const result = options.database.deleteOrArchiveTariff(params.tariffId, request.actor.actorId);
+      if (result.status === "not_found") {
+        return reply.code(404).send({
+          error: "TARIFF_NOT_FOUND",
+          message: "Tarife bulunamadı veya zaten kaldırılmış.",
+        });
+      }
+      if (result.status === "protected") {
+        return reply.code(409).send({ error: result.code, message: result.message });
+      }
+      return reply.code(200).send({
+        removed: true,
+        action: result.status,
+        tariffId: result.tariffId,
+        name: result.name,
+      });
+    },
+  );
+
   app.post(
     "/api/v1/simulation-runs/:runId/bills",
     { preHandler: requirePermission("billing:write") },
     (request, reply) => {
+      if (!request.actor) return reply.code(401).send({ error: "UNAUTHENTICATED" });
       const params = z.object({ runId: z.string().min(1).max(96) }).parse(request.params);
       const body = z.object({ tariffId: z.string().uuid() }).strict().parse(request.body);
       try {
-        return reply.code(200).send(options.database.calculateRunBill(params.runId, body.tariffId));
+        return reply.code(200).send(
+          options.database.calculateRunBill(params.runId, body.tariffId, {
+            scope: "operational",
+            actorId: request.actor.actorId,
+          }),
+        );
       } catch (error) {
+        if (error instanceof TariffArchivedError) {
+          return reply.code(409).send({
+            error: "TARIFF_ARCHIVED",
+            message: error.message,
+          });
+        }
         if (error instanceof RangeError) {
           return reply.code(422).send({
             error: "TARIFF_NOT_VALID_FOR_PERIOD",

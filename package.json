@@ -22,7 +22,10 @@
     "test:coverage": "pnpm build:packages && vitest run --coverage",
     "typecheck": "pnpm -r --if-present typecheck",
     "security:dependencies": "pnpm audit --audit-level high",
-    "verify": "pnpm typecheck && pnpm lint && pnpm test && pnpm build"
+    "verify": "pnpm typecheck && pnpm lint && pnpm test && pnpm build",
+    "viewer:scenarios": "node scripts/viewer-cli.mjs scenarios",
+    "viewer:run": "node scripts/viewer-cli.mjs run",
+    "viewer:status": "node scripts/viewer-cli.mjs status"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

@@ -140,6 +140,9 @@ export interface HanSessionState {
   tariffs: TariffItem[];
   loadingTariffs: boolean;
   creatingTariff: boolean;
+  editingTariffList: boolean;
+  confirmDeleteTariffId: string | undefined;
+  deletingTariffId: string | undefined;
   calculatingBillTariffId: string | undefined;
   tariffDraft: TariffFormDraft;
   tariffFieldErrors: TariffFieldErrors;
@@ -165,7 +168,7 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
-function createInitialState(): HanSessionState {
+function createInitialState(now: Date = new Date()): HanSessionState {
   return {
     token: "",
     tokenDraft: "",
@@ -190,8 +193,11 @@ function createInitialState(): HanSessionState {
     tariffs: [],
     loadingTariffs: false,
     creatingTariff: false,
+    editingTariffList: false,
+    confirmDeleteTariffId: undefined,
+    deletingTariffId: undefined,
     calculatingBillTariffId: undefined,
-    tariffDraft: createEmptyTariffDraft(),
+    tariffDraft: createEmptyTariffDraft(now),
     tariffFieldErrors: {},
     tariffError: undefined,
     tariffStatusMessage: undefined,
@@ -210,11 +216,13 @@ interface WorkspacePayload {
 export interface HanSessionControllerOptions {
   fetchImpl?: typeof fetch;
   baseUrl?: string;
+  now?: () => Date;
 }
 
 export class HanSessionController {
   readonly #fetchImpl: typeof fetch;
   readonly #baseUrl: string;
+  readonly #now: () => Date;
   readonly #listeners = new Set<() => void>();
   readonly #activeSessionControllers = new Set<AbortController>();
   #connectController: AbortController | null = null;
@@ -222,11 +230,19 @@ export class HanSessionController {
   #connectAttempt = 0;
   #loadRunAttempt = 0;
   #loadTariffsAttempt = 0;
+  #viewerPollInFlight = false;
+  #viewerPollTimer: ReturnType<typeof setTimeout> | null = null;
+  #viewerPollGeneration = 0;
+  #viewerPollFailures = 0;
   #state: HanSessionState = createInitialState();
 
   constructor(options: HanSessionControllerOptions = {}) {
     this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#baseUrl = options.baseUrl ?? "http://127.0.0.1:3000";
+    this.#now = options.now ?? (() => new Date());
+    if (options.now) {
+      this.#state = createInitialState(this.#now());
+    }
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -292,6 +308,7 @@ export class HanSessionController {
       this.#sessionEpoch += 1;
       this.#loadRunAttempt += 1;
       this.#loadTariffsAttempt += 1;
+      this.stopViewerPolling();
       this.#abortActiveSessionRequests();
 
       this.#updateState({
@@ -314,8 +331,11 @@ export class HanSessionController {
         tariffs: [],
         loadingTariffs: false,
         creatingTariff: false,
+        editingTariffList: false,
+        confirmDeleteTariffId: undefined,
+        deletingTariffId: undefined,
         calculatingBillTariffId: undefined,
-        tariffDraft: createEmptyTariffDraft(),
+        tariffDraft: createEmptyTariffDraft(this.#now()),
         tariffFieldErrors: {},
         tariffError: undefined,
         tariffStatusMessage: undefined,
@@ -358,12 +378,13 @@ export class HanSessionController {
     this.#connectAttempt += 1;
     this.#loadRunAttempt += 1;
     this.#loadTariffsAttempt += 1;
+    this.stopViewerPolling();
     this.#connectController?.abort();
     this.#connectController = null;
     this.#abortActiveSessionRequests();
 
     this.#updateState({
-      ...createInitialState(),
+      ...createInitialState(this.#now()),
       bucketMinutes: this.#state.bucketMinutes,
       showBatteryOverlay: this.#state.showBatteryOverlay,
       selectedScenario: this.#state.selectedScenario,
@@ -378,7 +399,8 @@ export class HanSessionController {
 
     const epoch = this.#sessionEpoch;
     const { signal, release } = this.#createSessionSignal();
-    const preferredRunId = this.#state.selectedRunId || undefined;
+    const preferredRunId =
+      this.#state.session?.role === "viewer" ? undefined : this.#state.selectedRunId || undefined;
     const resolution = this.#state.bucketMinutes;
 
     this.#updateState({
@@ -411,8 +433,11 @@ export class HanSessionController {
               tariffs: [],
               loadingTariffs: false,
               creatingTariff: false,
+              editingTariffList: false,
+              confirmDeleteTariffId: undefined,
+              deletingTariffId: undefined,
               calculatingBillTariffId: undefined,
-              tariffDraft: createEmptyTariffDraft(),
+              tariffDraft: createEmptyTariffDraft(this.#now()),
               tariffFieldErrors: {},
               tariffError: undefined,
               tariffStatusMessage: undefined,
@@ -548,6 +573,8 @@ export class HanSessionController {
     if (!this.#state.connected || this.#state.session?.role !== "admin") return;
     this.#updateState({
       showTariffPanel: true,
+      editingTariffList: false,
+      confirmDeleteTariffId: undefined,
       tariffError: undefined,
       tariffStatusMessage: undefined,
     });
@@ -557,10 +584,117 @@ export class HanSessionController {
   closeTariffPanel(): void {
     this.#updateState({
       showTariffPanel: false,
+      editingTariffList: false,
+      confirmDeleteTariffId: undefined,
       tariffError: undefined,
       tariffStatusMessage: undefined,
       tariffFieldErrors: {},
     });
+  }
+
+  toggleTariffEditMode(): void {
+    if (this.#state.session?.role !== "admin") return;
+    if (this.#state.deletingTariffId !== undefined) return;
+    this.#updateState({
+      editingTariffList: !this.#state.editingTariffList,
+      confirmDeleteTariffId: undefined,
+      tariffError: undefined,
+    });
+  }
+
+  requestDeleteTariff(tariffId: string): void {
+    if (this.#state.session?.role !== "admin") return;
+    if (!this.#state.editingTariffList || this.#state.deletingTariffId !== undefined) return;
+    this.#updateState({
+      confirmDeleteTariffId: tariffId,
+      tariffError: undefined,
+    });
+  }
+
+  cancelDeleteTariff(): void {
+    if (this.#state.deletingTariffId !== undefined) return;
+    this.#updateState({ confirmDeleteTariffId: undefined });
+  }
+
+  async deleteTariff(tariffId: string): Promise<boolean> {
+    const activeToken = this.#state.token;
+    if (
+      !activeToken ||
+      this.#state.session?.role !== "admin" ||
+      this.#state.deletingTariffId !== undefined ||
+      this.#state.creatingTariff ||
+      this.#state.calculatingBillTariffId !== undefined
+    ) {
+      return false;
+    }
+
+    const epoch = this.#sessionEpoch;
+    const { signal, release } = this.#createSessionSignal();
+
+    this.#updateState({
+      deletingTariffId: tariffId,
+      tariffError: undefined,
+      tariffStatusMessage: undefined,
+    });
+
+    try {
+      const removed = await this.#requestJson<{
+        removed: boolean;
+        action: "deleted" | "archived";
+        tariffId: string;
+        name: string;
+      }>(`/api/v1/tariffs/${encodeURIComponent(tariffId)}`, activeToken, {
+        method: "DELETE",
+        signal,
+      });
+      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+
+      let nextTariffs = this.#state.tariffs.filter((item) => item.id !== tariffId);
+      try {
+        const listRes = await this.#requestJson<{ tariffs: TariffItem[] }>(
+          "/api/v1/tariffs",
+          activeToken,
+          { signal },
+        );
+        if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+        nextTariffs = listRes.tariffs;
+      } catch (listError) {
+        if (
+          isAbortError(listError) ||
+          (listError instanceof ApiClientError && listError.status === 401)
+        ) {
+          throw listError;
+        }
+      }
+
+      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+
+      this.#updateState({
+        tariffs: nextTariffs,
+        deletingTariffId: undefined,
+        confirmDeleteTariffId: undefined,
+        tariffError: undefined,
+        tariffStatusMessage:
+          removed.action === "archived"
+            ? `"${removed.name}" tarifesi geçmiş faturaları koruyacak şekilde arşivlendi ve listeden kaldırıldı.`
+            : `"${removed.name}" tarifesi listeden kaldırıldı.`,
+      });
+      return true;
+    } catch (caught) {
+      if (signal.aborted || isAbortError(caught) || epoch !== this.#sessionEpoch) return false;
+      if (caught instanceof ApiClientError && caught.status === 401) {
+        this.#invalidateSessionOn401(epoch);
+        return false;
+      }
+      this.#updateState({
+        deletingTariffId: undefined,
+        confirmDeleteTariffId: undefined,
+        tariffError: caught instanceof Error ? caught.message : "Tarife kaldırılamadı.",
+      });
+      return false;
+    } finally {
+      release();
+    }
   }
 
   updateTariffDraft(patch: Partial<TariffFormDraft>): void {
@@ -631,7 +765,7 @@ export class HanSessionController {
   resetTariffDraft(): void {
     if (this.#state.session?.role !== "admin") return;
     this.#updateState({
-      tariffDraft: createEmptyTariffDraft(),
+      tariffDraft: createEmptyTariffDraft(this.#now()),
       tariffFieldErrors: {},
       tariffError: undefined,
     });
@@ -690,7 +824,7 @@ export class HanSessionController {
       return false;
     }
 
-    const validation = validateTariffDraft(this.#state.tariffDraft);
+    const validation = validateTariffDraft(this.#state.tariffDraft, this.#now());
     if (!validation.ok) {
       this.#updateState({
         tariffFieldErrors: validation.fieldErrors,
@@ -749,7 +883,7 @@ export class HanSessionController {
       this.#updateState({
         tariffs: nextTariffs,
         creatingTariff: false,
-        tariffDraft: createEmptyTariffDraft(),
+        tariffDraft: createEmptyTariffDraft(this.#now()),
         tariffFieldErrors: {},
         tariffError: undefined,
         tariffStatusMessage: `Yeni tarife kaydedildi: "${created.tariff.name}". Geçmiş fatura kayıtları değiştirilmedi.`,
@@ -819,8 +953,8 @@ export class HanSessionController {
         tariffError: undefined,
         tariffStatusMessage:
           appliedTariffId === tariffId
-            ? "Seçili çalıştırma için fatura hesaplandı ve Faturalandırma kartı güncellendi."
-            : "Bu çalıştırma ve tarife için mevcut fatura kaydı korundu (idempotent).",
+            ? "Seçili çalıştırma için aktif fatura tarifesi güncellendi ve Faturalandırma kartına yansıtıldı."
+            : "Bu çalıştırma ve tarife için mevcut fatura kaydı korundu.",
       });
       return true;
     } catch (caught) {
@@ -836,6 +970,137 @@ export class HanSessionController {
       return false;
     } finally {
       release();
+    }
+  }
+
+  /**
+   * Low-cost controlled background synchronization for Viewer scope.
+   * Checks whether the active Viewer simulation run changed and atomically reloads
+   * dashboard + measurements only when a new active run is detected.
+   */
+  async pollViewerActiveRun(): Promise<boolean> {
+    const activeToken = this.#state.token;
+    if (
+      !this.#state.connected ||
+      !activeToken ||
+      this.#state.session?.role !== "viewer" ||
+      this.#viewerPollInFlight
+    ) {
+      return false;
+    }
+
+    const epoch = this.#sessionEpoch;
+    const resolution = this.#state.bucketMinutes;
+    const { signal, release } = this.#createSessionSignal();
+    this.#viewerPollInFlight = true;
+
+    try {
+      const runsResponse = await this.#requestJson<{ runs: SimulationRun[] }>(
+        "/api/v1/simulation-runs",
+        activeToken,
+        { signal },
+      );
+      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+
+      const target = runsResponse.runs.find((run) => run.active === 1) ?? runsResponse.runs[0];
+      const targetRunId = target?.run_id ?? "";
+
+      if (
+        targetRunId === this.#state.selectedRunId &&
+        (!targetRunId || this.#state.dashboard?.run?.run_id === targetRunId)
+      ) {
+        this.#viewerPollFailures = 0;
+        return true;
+      }
+
+      if (!target) {
+        this.#viewerPollFailures = 0;
+        this.#updateState({
+          runs: runsResponse.runs,
+          selectedRunId: "",
+          series: [],
+        });
+        return true;
+      }
+
+      const [snapshot, timeline] = await Promise.all([
+        this.#requestJson<DashboardResponse>(
+          `/api/v1/dashboard?runId=${encodeURIComponent(target.run_id)}`,
+          activeToken,
+          { signal },
+        ),
+        this.#requestJson<{ measurements: SeriesPoint[] }>(
+          `/api/v1/simulation-runs/${encodeURIComponent(target.run_id)}/measurements?bucketMinutes=${resolution}`,
+          activeToken,
+          { signal },
+        ),
+      ]);
+      if (signal.aborted || epoch !== this.#sessionEpoch) return false;
+
+      this.#viewerPollFailures = 0;
+      this.#updateState({
+        runs: runsResponse.runs,
+        selectedRunId: target.run_id,
+        dashboard: snapshot,
+        series: timeline.measurements,
+        eventPage: 1,
+        error: undefined,
+      });
+      return true;
+    } catch (caught) {
+      if (signal.aborted || isAbortError(caught) || epoch !== this.#sessionEpoch) return false;
+      if (caught instanceof ApiClientError && caught.status === 401) {
+        this.#invalidateSessionOn401(epoch);
+        return false;
+      }
+      this.#viewerPollFailures = Math.min(4, this.#viewerPollFailures + 1);
+      return false;
+    } finally {
+      this.#viewerPollInFlight = false;
+      release();
+    }
+  }
+
+  startViewerPolling(intervalMs = 2500): () => void {
+    this.stopViewerPolling();
+    if (!this.#state.connected || this.#state.session?.role !== "viewer") {
+      return () => undefined;
+    }
+
+    const generation = ++this.#viewerPollGeneration;
+    const baseDelay = Math.max(1000, intervalMs);
+
+    const scheduleNext = () => {
+      if (
+        generation !== this.#viewerPollGeneration ||
+        !this.#state.connected ||
+        this.#state.session?.role !== "viewer"
+      ) {
+        return;
+      }
+      const delay = Math.min(30_000, baseDelay * 2 ** this.#viewerPollFailures);
+      this.#viewerPollTimer = setTimeout(() => {
+        if (generation !== this.#viewerPollGeneration) return;
+        void this.pollViewerActiveRun().finally(() => {
+          scheduleNext();
+        });
+      }, delay);
+    };
+
+    scheduleNext();
+    return () => {
+      if (generation === this.#viewerPollGeneration) {
+        this.stopViewerPolling();
+      }
+    };
+  }
+
+  stopViewerPolling(): void {
+    this.#viewerPollGeneration += 1;
+    this.#viewerPollFailures = 0;
+    if (this.#viewerPollTimer !== null) {
+      clearTimeout(this.#viewerPollTimer);
+      this.#viewerPollTimer = null;
     }
   }
 
@@ -862,10 +1127,11 @@ export class HanSessionController {
     this.#sessionEpoch += 1;
     this.#loadRunAttempt += 1;
     this.#loadTariffsAttempt += 1;
+    this.stopViewerPolling();
     this.#abortActiveSessionRequests();
 
     this.#updateState({
-      ...createInitialState(),
+      ...createInitialState(this.#now()),
       bucketMinutes: this.#state.bucketMinutes,
       showBatteryOverlay: this.#state.showBatteryOverlay,
       selectedScenario: this.#state.selectedScenario,

@@ -66,9 +66,11 @@ describe("tariff-utils", () => {
     expect(formatBasisPointsPercent(1_050)).toBe("%10,5");
   });
 
-  it("validates complete tariff drafts and checks billing day validity", () => {
-    const draft = createEmptyTariffDraft(new Date("2026-12-09T10:00:00Z"));
-    const invalidEmpty = validateTariffDraft(draft);
+  it("validates complete tariff drafts, enforces non-past start date in Europe/Istanbul, and checks billing day validity", () => {
+    const fixedNow = new Date("2026-12-01T23:55:00+03:00");
+    const draft = createEmptyTariffDraft(fixedNow);
+    expect(draft.validFrom).toBe("2026-12-01");
+    const invalidEmpty = validateTariffDraft(draft, fixedNow);
     expect(invalidEmpty.ok).toBe(false);
     if (!invalidEmpty.ok) {
       expect(invalidEmpty.fieldErrors.name).toBeDefined();
@@ -78,33 +80,58 @@ describe("tariff-utils", () => {
       expect(invalidEmpty.fieldErrors.distributionTlPerKwh).toBeDefined();
     }
 
-    const badRange = validateTariffDraft({
-      ...draft,
-      name: "Geçersiz aralık",
-      t1TlPerKwh: "2,5",
-      t2TlPerKwh: "3,5",
-      t3TlPerKwh: "1,75",
-      distributionTlPerKwh: "1,0",
-      validFrom: "2026-12-10",
-      validUntil: "2026-12-10",
-    });
+    const pastStart = validateTariffDraft(
+      {
+        ...draft,
+        name: "Geçmiş Başlangıç",
+        t1TlPerKwh: "2,5",
+        t2TlPerKwh: "3,5",
+        t3TlPerKwh: "1,75",
+        distributionTlPerKwh: "1,0",
+        validFrom: "2026-11-30",
+      },
+      fixedNow,
+    );
+    expect(pastStart.ok).toBe(false);
+    if (!pastStart.ok) {
+      expect(pastStart.fieldErrors.validFrom).toBe(
+        "Yeni tarifeler geçmiş bir tarihten itibaren geçerli olacak şekilde oluşturulamaz.",
+      );
+    }
+
+    const badRange = validateTariffDraft(
+      {
+        ...draft,
+        name: "Geçersiz aralık",
+        t1TlPerKwh: "2,5",
+        t2TlPerKwh: "3,5",
+        t3TlPerKwh: "1,75",
+        distributionTlPerKwh: "1,0",
+        validFrom: "2026-12-10",
+        validUntil: "2026-12-10",
+      },
+      fixedNow,
+    );
     expect(badRange.ok).toBe(false);
     if (!badRange.ok) {
       expect(badRange.fieldErrors.validUntil).toContain("sonra");
     }
 
-    const valid = validateTariffDraft({
-      ...draft,
-      name: "2026 Kış Tarifesi",
-      t1TlPerKwh: "2,80",
-      t2TlPerKwh: "4,10",
-      t3TlPerKwh: "1,65",
-      distributionTlPerKwh: "1,10",
-      validFrom: "2026-12-01",
-      validUntil: "2027-01-01",
-      demonstration: true,
-      taxes: [{ code: "KDV", ratePercent: "20" }],
-    });
+    const valid = validateTariffDraft(
+      {
+        ...draft,
+        name: "2026 Kış Tarifesi",
+        t1TlPerKwh: "2,80",
+        t2TlPerKwh: "4,10",
+        t3TlPerKwh: "1,65",
+        distributionTlPerKwh: "1,10",
+        validFrom: "2026-12-01",
+        validUntil: "2027-01-01",
+        demonstration: true,
+        taxes: [{ code: "KDV", ratePercent: "20" }],
+      },
+      fixedNow,
+    );
     expect(valid.ok).toBe(true);
     if (valid.ok) {
       expect(valid.payload.pricesMicroliraPerKWh).toEqual({

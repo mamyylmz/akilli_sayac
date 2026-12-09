@@ -1,4 +1,11 @@
-import { useMemo, useState, useSyncExternalStore, type FormEvent, type MouseEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+  type MouseEvent,
+} from "react";
 import {
   createHanSessionController,
   DEFAULT_SCENARIOS,
@@ -615,6 +622,12 @@ export function App({ controller: providedController }: { controller?: HanSessio
     showTariffPanel,
   } = state;
   const isAdmin = session?.role === "admin";
+  const isViewer = session?.role === "viewer";
+
+  useEffect(() => {
+    if (!connected || !isViewer) return;
+    return controller.startViewerPolling(2500);
+  }, [connected, isViewer, controller]);
 
   async function handleConnect(event: FormEvent) {
     event.preventDefault();
@@ -738,6 +751,8 @@ export function App({ controller: providedController }: { controller?: HanSessio
                   : "Bağlantı Yok"}
           </span>
 
+          {connected && isViewer ? <span className="status-chip">Salt okunur izleme</span> : null}
+
           {connected ? (
             <div className="connection-actions">
               <button
@@ -842,12 +857,12 @@ export function App({ controller: providedController }: { controller?: HanSessio
               Yerel SQLite veritabanında görüntülenecek bir simülasyon çalıştırması kayıtlı değil.
               {session?.canImport
                 ? " Aşağıdaki alandan senaryo seçerek yeni bir test oluşturabilirsiniz."
-                : " Salt okunur oturumda yeni test oluşturulamaz; veri yüklemek için operator veya admin belirteci ile bağlanın."}
+                : " Salt okunur Viewer oturumunda yeni test başlatılamaz; Viewer simülasyonu yetkili yerel CLI üzerinden çalıştırılabilir."}
             </p>
           </section>
         )}
 
-        {connected && (
+        {connected && session?.canImport && (
           <section className="card" aria-labelledby="new-test-title">
             <div className="section-header-bar">
               <div>
@@ -856,45 +871,38 @@ export function App({ controller: providedController }: { controller?: HanSessio
               </div>
             </div>
 
-            {!session?.canImport ? (
-              <div className="banner banner-warning">
-                Bu oturum salt okunur <strong>{session?.role}</strong> yetkisiyle açık. Yeni test
-                başlatmak için <code>operator</code> veya <code>admin</code> belirteci kullanın.
-              </div>
-            ) : (
-              <form onSubmit={(event) => void handleRunSyntheticTest(event)}>
-                <div className="test-form-grid">
-                  <label>
-                    Test senaryosu
-                    <select
-                      value={selectedScenario}
-                      onChange={(event) =>
-                        controller.setSelectedScenario(
-                          event.target.value as SyntheticScenarioOption["id"],
-                        )
-                      }
-                      disabled={creatingTest}
-                    >
-                      {scenarios.map((scenario) => (
-                        <option key={scenario.id} value={scenario.id}>
-                          {scenario.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <div className="form-submit-cell">
-                    <button type="submit" disabled={creatingTest || loading}>
-                      {creatingTest ? "Test çalıştırılıyor…" : "Testi başlat"}
-                    </button>
-                  </div>
+            <form onSubmit={(event) => void handleRunSyntheticTest(event)}>
+              <div className="test-form-grid">
+                <label>
+                  Test senaryosu
+                  <select
+                    value={selectedScenario}
+                    onChange={(event) =>
+                      controller.setSelectedScenario(
+                        event.target.value as SyntheticScenarioOption["id"],
+                      )
+                    }
+                    disabled={creatingTest}
+                  >
+                    {scenarios.map((scenario) => (
+                      <option key={scenario.id} value={scenario.id}>
+                        {scenario.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="form-submit-cell">
+                  <button type="submit" disabled={creatingTest || loading}>
+                    {creatingTest ? "Test çalıştırılıyor…" : "Testi başlat"}
+                  </button>
                 </div>
-                {activeScenarioInfo ? (
-                  <p className="scenario-note">
-                    <strong>Senaryo kapsamı:</strong> {activeScenarioInfo.description}
-                  </p>
-                ) : null}
-              </form>
-            )}
+              </div>
+              {activeScenarioInfo ? (
+                <p className="scenario-note">
+                  <strong>Senaryo kapsamı:</strong> {activeScenarioInfo.description}
+                </p>
+              ) : null}
+            </form>
           </section>
         )}
 

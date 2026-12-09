@@ -28,7 +28,7 @@ export function installHttpSecurity(app: FastifyInstance, options: HttpSecurityO
       void reply.header("access-control-allow-origin", origin);
       void reply.header("vary", "Origin");
       void reply.header("access-control-allow-headers", "authorization, content-type");
-      void reply.header("access-control-allow-methods", "GET, POST, OPTIONS");
+      void reply.header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
     }
 
     const now = Date.now();
@@ -65,6 +65,20 @@ export function requirePermission(permission: Permission) {
     }
     if (!hasPermission(request.actor, permission)) {
       await reply.code(403).send({ error: "FORBIDDEN", message: "Permission is required" });
+    }
+  };
+}
+
+export function requireAdmin() {
+  return async function adminGuard(request: FastifyRequest, reply: FastifyReply) {
+    if (!request.actor) {
+      await reply
+        .code(401)
+        .send({ error: "UNAUTHENTICATED", message: "Authentication is required" });
+      return;
+    }
+    if (request.actor.role !== "admin") {
+      await reply.code(403).send({ error: "FORBIDDEN", message: "Admin role is required" });
     }
   };
 }

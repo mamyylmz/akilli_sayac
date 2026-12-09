@@ -233,6 +233,7 @@ export class HanSessionController {
   readonly #now: () => Date;
   readonly #listeners = new Set<() => void>();
   readonly #activeSessionControllers = new Set<AbortController>();
+  readonly #activePollControllers = new Set<AbortController>();
   #connectController: AbortController | null = null;
   #sessionEpoch = 0;
   #connectAttempt = 0;
@@ -243,6 +244,7 @@ export class HanSessionController {
   #viewerPollGeneration = 0;
   #viewerPollFailures = 0;
   #pollRequestId = 0;
+  #workspaceMutationSeq = 0;
   #state: HanSessionState = createInitialState();
 
   constructor(options: HanSessionControllerOptions = {}) {
@@ -315,6 +317,7 @@ export class HanSessionController {
       if (controller.signal.aborted || attemptId !== this.#connectAttempt) return;
 
       this.#sessionEpoch += 1;
+      this.#workspaceMutationSeq += 1;
       this.#loadRunAttempt += 1;
       this.#loadTariffsAttempt += 1;
       this.stopSessionPolling();
@@ -385,6 +388,7 @@ export class HanSessionController {
 
   disconnect(): void {
     this.#sessionEpoch += 1;
+    this.#workspaceMutationSeq += 1;
     this.#connectAttempt += 1;
     this.#loadRunAttempt += 1;
     this.#loadTariffsAttempt += 1;
@@ -424,6 +428,7 @@ export class HanSessionController {
       if (signal.aborted || epoch !== this.#sessionEpoch) return;
 
       const isAdmin = workspace.sessionInfo.role === "admin";
+      this.#workspaceMutationSeq += 1;
       this.#updateState({
         connected: true,
         session: workspace.sessionInfo,
@@ -499,6 +504,7 @@ export class HanSessionController {
         return;
       }
 
+      this.#workspaceMutationSeq += 1;
       this.#updateState({
         selectedRunId: runId,
         eventPage: 1,
@@ -556,6 +562,7 @@ export class HanSessionController {
       const workspace = await this.#fetchWorkspace(activeToken, signal, resolution, created.runId);
       if (signal.aborted || epoch !== this.#sessionEpoch) return;
 
+      this.#workspaceMutationSeq += 1;
       this.#updateState({
         connected: true,
         session: workspace.sessionInfo,
@@ -965,6 +972,7 @@ export class HanSessionController {
       });
       if (signal.aborted || epoch !== this.#sessionEpoch) return false;
 
+      this.#workspaceMutationSeq += 1;
       this.#updateState({
         dashboard: snapshot,
         activeTariffId: activated.tariffId,
@@ -991,36 +999,56 @@ export class HanSessionController {
 
   /**
    * Low-cost controlled background synchronization for all connected roles.
-   * - Checks `/api/v1/simulation-runs` (read-only) for global `activeTariffId` changes across
-   *   Viewer, Operator, and Admin, and for Viewer active run updates.
-   * - Preserves Operator/Admin inspected `selectedRunId`, `series`, and `eventPage`.
-   * - Avoids reloading dashboard/measurements when neither active tariff nor Viewer run changed.
+   * - Scopes each polling lifecycle to its own monotonically increasing `generation`
+   *   and dedicated poll `AbortController` set so stop/unmount immediately invalidates
+   *   in-flight polling without aborting unrelated user actions.
+   * - Composes `sessionEpoch`, `generation`, `pollRequestId`, and `#workspaceMutationSeq`
+   *   guards across every await boundary, state commit, error handler, and finally cleanup.
    */
-  async pollSessionUpdates(): Promise<boolean> {
+  async pollSessionUpdates(expectedGeneration = this.#viewerPollGeneration): Promise<boolean> {
     const activeToken = this.#state.token;
     const activeRole = this.#state.session?.role;
-    if (!this.#state.connected || !activeToken || !activeRole || this.#viewerPollInFlight) {
+    if (
+      !this.#state.connected ||
+      !activeToken ||
+      !activeRole ||
+      this.#viewerPollInFlight ||
+      expectedGeneration !== this.#viewerPollGeneration
+    ) {
       return false;
     }
 
     const epoch = this.#sessionEpoch;
+    const generation = expectedGeneration;
     const pollRequestId = ++this.#pollRequestId;
+    const capturedMutationSeq = this.#workspaceMutationSeq;
     const resolution = this.#state.bucketMinutes;
     const capturedSelectedRunId = this.#state.selectedRunId;
     const capturedActiveTariffId = this.#state.activeTariffId;
-    const { signal, release } = this.#createSessionSignal();
+    const { signal, release } = this.#createPollSignal();
     this.#viewerPollInFlight = true;
+
+    const isGenerationCurrent = (): boolean =>
+      !signal.aborted &&
+      epoch === this.#sessionEpoch &&
+      generation === this.#viewerPollGeneration &&
+      this.#state.connected &&
+      this.#state.session?.role === activeRole;
+
+    const isSafeToCommit = (): boolean =>
+      isGenerationCurrent() &&
+      this.#workspaceMutationSeq === capturedMutationSeq &&
+      this.#state.activatingTariffId === undefined &&
+      !this.#state.creatingTest &&
+      this.#state.selectedRunId === capturedSelectedRunId &&
+      this.#state.bucketMinutes === resolution;
 
     try {
       const runsResponse = await this.#requestJson<{
         runs: SimulationRun[];
         activeTariffId?: string;
       }>("/api/v1/simulation-runs", activeToken, { signal });
-      if (
-        signal.aborted ||
-        epoch !== this.#sessionEpoch ||
-        this.#state.session?.role !== activeRole
-      ) {
+      if (!isGenerationCurrent()) {
         return false;
       }
 
@@ -1032,38 +1060,46 @@ export class HanSessionController {
         const target = runsResponse.runs.find((run) => run.active === 1) ?? runsResponse.runs[0];
         const targetRunId = target?.run_id ?? "";
         const runChanged =
-          targetRunId !== this.#state.selectedRunId ||
+          targetRunId !== capturedSelectedRunId ||
           (targetRunId !== "" && this.#state.dashboard?.run?.run_id !== targetRunId);
 
         if (!runChanged && !tariffChanged) {
-          this.#viewerPollFailures = 0;
+          if (isGenerationCurrent()) {
+            this.#viewerPollFailures = 0;
+          }
           return true;
         }
 
         if (!target) {
-          this.#viewerPollFailures = 0;
           if (tariffChanged) {
             const snapshot = await this.#requestJson<DashboardResponse>(
               "/api/v1/dashboard",
               activeToken,
               { signal },
             );
-            if (
-              signal.aborted ||
-              epoch !== this.#sessionEpoch ||
-              this.#state.session?.role !== activeRole
-            ) {
+            if (!isSafeToCommit()) {
               return false;
             }
+            this.#viewerPollFailures = 0;
+            this.#workspaceMutationSeq += 1;
             this.#updateState({
               runs: runsResponse.runs,
               selectedRunId: "",
               dashboard: snapshot,
               series: [],
-              activeTariffId: nextActiveTariffId ?? this.#state.activeTariffId,
+              activeTariffId:
+                snapshot.billing?.tariff?.id ??
+                snapshot.billing?.bill?.tariffId ??
+                nextActiveTariffId ??
+                this.#state.activeTariffId,
             });
             return true;
           }
+          if (!isSafeToCommit()) {
+            return false;
+          }
+          this.#viewerPollFailures = 0;
+          this.#workspaceMutationSeq += 1;
           this.#updateState({
             runs: runsResponse.runs,
             selectedRunId: "",
@@ -1079,21 +1115,18 @@ export class HanSessionController {
             activeToken,
             { signal },
           );
-          if (
-            signal.aborted ||
-            epoch !== this.#sessionEpoch ||
-            this.#state.session?.role !== activeRole
-          ) {
+          if (!isSafeToCommit()) {
             return false;
           }
           this.#viewerPollFailures = 0;
+          this.#workspaceMutationSeq += 1;
           this.#updateState({
             runs: runsResponse.runs,
             dashboard: snapshot,
             activeTariffId:
-              nextActiveTariffId ??
               snapshot.billing?.tariff?.id ??
               snapshot.billing?.bill?.tariffId ??
+              nextActiveTariffId ??
               this.#state.activeTariffId,
             error: undefined,
           });
@@ -1112,24 +1145,21 @@ export class HanSessionController {
             { signal },
           ),
         ]);
-        if (
-          signal.aborted ||
-          epoch !== this.#sessionEpoch ||
-          this.#state.session?.role !== activeRole
-        ) {
+        if (!isSafeToCommit()) {
           return false;
         }
 
         this.#viewerPollFailures = 0;
+        this.#workspaceMutationSeq += 1;
         this.#updateState({
           runs: runsResponse.runs,
           selectedRunId: target.run_id,
           dashboard: snapshot,
           series: timeline.measurements,
           activeTariffId:
-            nextActiveTariffId ??
             snapshot.billing?.tariff?.id ??
             snapshot.billing?.bill?.tariffId ??
+            nextActiveTariffId ??
             this.#state.activeTariffId,
           eventPage: 1,
           error: undefined,
@@ -1139,12 +1169,13 @@ export class HanSessionController {
 
       // Operator & Admin: synchronize global active tariff changes while preserving inspected runId
       if (!tariffChanged) {
-        this.#viewerPollFailures = 0;
+        if (isGenerationCurrent()) {
+          this.#viewerPollFailures = 0;
+        }
         return true;
       }
 
-      if (this.#state.selectedRunId !== capturedSelectedRunId) {
-        this.#viewerPollFailures = 0;
+      if (!isSafeToCommit()) {
         return false;
       }
 
@@ -1154,36 +1185,50 @@ export class HanSessionController {
       const snapshot = await this.#requestJson<DashboardResponse>(dashboardUrl, activeToken, {
         signal,
       });
-      if (
-        signal.aborted ||
-        epoch !== this.#sessionEpoch ||
-        this.#state.session?.role !== activeRole ||
-        this.#state.selectedRunId !== capturedSelectedRunId
-      ) {
+      if (!isSafeToCommit()) {
         return false;
       }
 
       this.#viewerPollFailures = 0;
+      this.#workspaceMutationSeq += 1;
       this.#updateState({
         dashboard: snapshot,
         activeTariffId:
-          nextActiveTariffId ??
           snapshot.billing?.tariff?.id ??
           snapshot.billing?.bill?.tariffId ??
+          nextActiveTariffId ??
           this.#state.activeTariffId,
         error: undefined,
       });
       return true;
     } catch (caught) {
-      if (signal.aborted || isAbortError(caught) || epoch !== this.#sessionEpoch) return false;
+      if (
+        signal.aborted ||
+        isAbortError(caught) ||
+        epoch !== this.#sessionEpoch ||
+        generation !== this.#viewerPollGeneration
+      ) {
+        return false;
+      }
       if (caught instanceof ApiClientError && caught.status === 401) {
         this.#invalidateSessionOn401(epoch);
         return false;
       }
-      this.#viewerPollFailures = Math.min(4, this.#viewerPollFailures + 1);
+      if (
+        epoch === this.#sessionEpoch &&
+        generation === this.#viewerPollGeneration &&
+        this.#state.connected &&
+        this.#state.session?.role === activeRole
+      ) {
+        this.#viewerPollFailures = Math.min(4, this.#viewerPollFailures + 1);
+      }
       return false;
     } finally {
-      if (this.#pollRequestId === pollRequestId) {
+      if (
+        this.#pollRequestId === pollRequestId &&
+        epoch === this.#sessionEpoch &&
+        generation === this.#viewerPollGeneration
+      ) {
         this.#viewerPollInFlight = false;
       }
       release();
@@ -1219,11 +1264,12 @@ export class HanSessionController {
         if (
           generation !== this.#viewerPollGeneration ||
           epoch !== this.#sessionEpoch ||
+          !this.#state.connected ||
           this.#state.session?.role !== expectedRole
         ) {
           return;
         }
-        void this.pollSessionUpdates().finally(() => {
+        void this.pollSessionUpdates(generation).finally(() => {
           scheduleNext();
         });
       }, delay);
@@ -1231,7 +1277,7 @@ export class HanSessionController {
 
     scheduleNext();
     return () => {
-      if (generation === this.#viewerPollGeneration) {
+      if (generation === this.#viewerPollGeneration && epoch === this.#sessionEpoch) {
         this.stopSessionPolling();
       }
     };
@@ -1250,10 +1296,29 @@ export class HanSessionController {
       clearTimeout(this.#viewerPollTimer);
       this.#viewerPollTimer = null;
     }
+    this.#abortActivePollRequests();
   }
 
   stopViewerPolling(): void {
     this.stopSessionPolling();
+  }
+
+  #createPollSignal(): { signal: AbortSignal; release: () => void } {
+    const controller = new AbortController();
+    this.#activePollControllers.add(controller);
+    return {
+      signal: controller.signal,
+      release: () => {
+        this.#activePollControllers.delete(controller);
+      },
+    };
+  }
+
+  #abortActivePollRequests(): void {
+    for (const controller of this.#activePollControllers) {
+      controller.abort();
+    }
+    this.#activePollControllers.clear();
   }
 
   #createSessionSignal(): { signal: AbortSignal; release: () => void } {
@@ -1277,6 +1342,7 @@ export class HanSessionController {
   #invalidateSessionOn401(epoch: number): boolean {
     if (epoch !== this.#sessionEpoch) return false;
     this.#sessionEpoch += 1;
+    this.#workspaceMutationSeq += 1;
     this.#loadRunAttempt += 1;
     this.#loadTariffsAttempt += 1;
     this.stopSessionPolling();

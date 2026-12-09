@@ -1545,5 +1545,461 @@ describe("Admin-only Tariff Management UI & Session Lifecycle", () => {
       expect(controller.getSnapshot().connected).toBe(false);
       stopAdmin();
     });
+
+    it("P01-P04, P07: rejects stale polling responses after stop/unmount and stop->start transitions even when AbortSignal is ignored", async () => {
+      vi.useFakeTimers();
+
+      const tariffAId = "00000000-0000-4000-8000-000000000001";
+      const tariffBId = "00000000-0000-4000-8000-000000000002";
+      const tariffCId = "00000000-0000-4000-8000-000000000003";
+      const run1 = makeRun("SIM-0001-20261210T010000-RUN00001");
+      const run2 = {
+        ...makeRun("SIM-0001-20261210T020000-RUN00002"),
+        scenario_id: "overload_protection",
+      };
+
+      const buildTariffDash = (runId: string, tariffId: string, tariffName: string) => ({
+        ...makeDashboard(runId),
+        billing: {
+          excluded_net_export_wh: 0,
+          pricing_mode: "current_demonstration" as const,
+          tariff: {
+            id: tariffId,
+            name: tariffName,
+            demonstration: true,
+            pricesMicroliraPerKWh: {
+              t1: 2_500_000,
+              t2: 3_500_000,
+              t3: 1_750_000,
+              distribution: 1_000_000,
+            },
+          },
+          bill: {
+            totalMicrolira: tariffId === tariffBId ? 77_000_000 : 48_500_000,
+            demonstration: true,
+            tariffId,
+          },
+        },
+      });
+
+      // Scenario A (P01 & P02 & P04): Operator polling gets stopped (unmount) while /dashboard is suspended,
+      // then restarted (startSessionPolling); new poll finishes with tariffC, THEN stale G1 resolves with tariffB ignoring AbortSignal.
+      let operatorDashCalls = 0;
+      const g1DashDeferred = deferred<Response>();
+      let activeServerTariff = { id: tariffBId, name: "Bayat Tarife B" };
+      let serverTariffAfterInit = false;
+
+      const operatorFetchMock: typeof fetch = (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("/api/v1/session")) {
+          return Promise.resolve(jsonResponse(sessionForRole("operator")));
+        }
+        if (url.endsWith("/api/v1/simulation-runs")) {
+          return Promise.resolve(
+            jsonResponse({
+              runs: [run1],
+              activeTariffId: serverTariffAfterInit ? activeServerTariff.id : tariffAId,
+            }),
+          );
+        }
+        if (url.endsWith("/api/v1/synthetic-scenarios")) {
+          return Promise.resolve(jsonResponse({ scenarios: [] }));
+        }
+        if (url.includes("/api/v1/dashboard")) {
+          operatorDashCalls += 1;
+          // Call 1: initial connect (tariffA); Call 2: G1 poll suspended (intentionally ignores AbortSignal!);
+          // Call 3+: G2 poll resolves immediately with tariffC
+          if (operatorDashCalls === 1) {
+            return Promise.resolve(
+              jsonResponse(buildTariffDash(run1.run_id, tariffAId, "Tarife A")),
+            );
+          }
+          if (operatorDashCalls === 2) {
+            return g1DashDeferred.promise;
+          }
+          return Promise.resolve(
+            jsonResponse(
+              buildTariffDash(run1.run_id, activeServerTariff.id, activeServerTariff.name),
+            ),
+          );
+        }
+        if (url.includes("/measurements")) {
+          return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+        }
+        return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+      };
+
+      const opController = createHanSessionController({ fetchImpl: operatorFetchMock });
+      await opController.connect("operator-token-valid");
+      serverTariffAfterInit = true;
+
+      // Start G1 and let its tick reach suspended g1DashDeferred (/dashboard)
+      const stopG1 = opController.startSessionPolling(2500);
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(operatorDashCalls).toBe(2);
+
+      // Unmount / stop G1 while g1DashDeferred is still pending (P01)
+      stopG1();
+
+      // Remount / start G2 for new polling lifecycle -> G2 observes tariffC and commits tariffC first (P02)
+      activeServerTariff = { id: tariffCId, name: "Güncel Tarife C" };
+      const stopG2 = opController.startSessionPolling(2500);
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(opController.getSnapshot().activeTariffId).toBe(tariffCId);
+      expect(opController.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(tariffCId);
+
+      // Now delayed G1 response resolves with stale tariffB (without AbortError, testing P04)
+      g1DashDeferred.resolve(
+        jsonResponse(buildTariffDash(run1.run_id, tariffBId, "Bayat Tarife B")),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(opController.getSnapshot().activeTariffId).toBe(tariffCId);
+      expect(opController.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(tariffCId);
+      expect(opController.getSnapshot().dashboard?.billing?.tariff?.name).toBe("Güncel Tarife C");
+      stopG2();
+
+      // Scenario B (P03 & P07): Viewer stop during multi-step (dashboard + measurements) load + stop -> start (old resolves BEFORE new)
+      let viewerDashCalls = 0;
+      let viewerMeasCalls = 0;
+      const g1ViewerRunsDeferred = deferred<Response>();
+      const g1ViewerMeasDeferred = deferred<Response>();
+      const g2ViewerRunsDeferred = deferred<Response>();
+      let activeViewerRunId = run1.run_id;
+      let viewerPollIdx = 0;
+
+      const viewerFetchMock: typeof fetch = (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("/api/v1/session")) {
+          return Promise.resolve(jsonResponse(sessionForRole("viewer")));
+        }
+        if (url.endsWith("/api/v1/simulation-runs")) {
+          viewerPollIdx += 1;
+          if (viewerPollIdx === 1) {
+            return Promise.resolve(jsonResponse({ runs: [run1], activeTariffId: tariffAId }));
+          }
+          if (viewerPollIdx === 2) {
+            // P03 G1 runs call suspended (ignores AbortSignal)
+            return g1ViewerRunsDeferred.promise;
+          }
+          if (viewerPollIdx === 3) {
+            // P03 G2 runs call suspended
+            return g2ViewerRunsDeferred.promise;
+          }
+          return Promise.resolve(
+            jsonResponse({
+              runs: [
+                { ...run2, active: 1 },
+                { ...run1, active: 0 },
+              ],
+              activeTariffId: tariffBId,
+            }),
+          );
+        }
+        if (url.endsWith("/api/v1/synthetic-scenarios")) {
+          return Promise.resolve(jsonResponse({ scenarios: [] }));
+        }
+        if (url.includes("/api/v1/dashboard")) {
+          viewerDashCalls += 1;
+          return Promise.resolve(
+            jsonResponse(
+              buildTariffDash(
+                activeViewerRunId,
+                activeViewerRunId === run2.run_id ? tariffBId : tariffAId,
+                activeViewerRunId === run2.run_id ? "Tarife B" : "Tarife A",
+              ),
+            ),
+          );
+        }
+        if (url.includes("/measurements")) {
+          viewerMeasCalls += 1;
+          // Call 1: connect, Call 2: G2 or P07 suspended measurements
+          if (viewerMeasCalls === 2) {
+            return g1ViewerMeasDeferred.promise;
+          }
+          return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+        }
+        return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+      };
+
+      const viewerController = createHanSessionController({ fetchImpl: viewerFetchMock });
+      await viewerController.connect("viewer-token-valid-1");
+      expect(viewerController.getSnapshot().selectedRunId).toBe(run1.run_id);
+
+      // P03: Start G1 (tick suspends g1ViewerRunsDeferred) -> Stop G1 -> Start G2 (tick suspends g2ViewerRunsDeferred)
+      const stopV1 = viewerController.startSessionPolling(2500);
+      await vi.advanceTimersByTimeAsync(2500);
+      stopV1();
+
+      activeViewerRunId = run2.run_id;
+      const stopV2 = viewerController.startSessionPolling(2500);
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(viewerPollIdx).toBe(3);
+
+      // Stale G1 resolves FIRST with run1/tariffC -> must be discarded without updating run or tariff!
+      g1ViewerRunsDeferred.resolve(
+        jsonResponse({ runs: [{ ...run1, active: 1 }], activeTariffId: tariffCId }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(viewerController.getSnapshot().activeTariffId).toBe(tariffAId);
+
+      // Now G2 resolves with run2/tariffB, and mid-flight stop occurs during measurements (P07)
+      g2ViewerRunsDeferred.resolve(
+        jsonResponse({
+          runs: [
+            { ...run2, active: 1 },
+            { ...run1, active: 0 },
+          ],
+          activeTariffId: tariffBId,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      // G2 is now waiting on g1ViewerMeasDeferred; stop G2 before measurements finishes (P07)
+      expect(viewerMeasCalls).toBe(2);
+      stopV2();
+
+      // Finish suspended measurements after stop -> partial/canceled update MUST NOT commit run2 or tariffB
+      g1ViewerMeasDeferred.resolve(jsonResponse({ measurements: makeSeries() }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(viewerController.getSnapshot().selectedRunId).toBe(run1.run_id);
+      expect(viewerController.getSnapshot().activeTariffId).toBe(tariffAId);
+
+      // P03 continuation: Starting G3 works normally and loads run2 + tariffB cleanly
+      const stopV3 = viewerController.startSessionPolling(2500);
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(viewerController.getSnapshot().selectedRunId).toBe(run2.run_id);
+      expect(viewerController.getSnapshot().activeTariffId).toBe(tariffBId);
+      expect(viewerDashCalls).toBeGreaterThanOrEqual(2);
+      stopV3();
+    });
+
+    it("P05, P06, P08: isolates delayed 401/error/finally of stopped generation and prevents duplicate timers on repeated effect cycles", async () => {
+      vi.useFakeTimers();
+
+      const tariffAId = "00000000-0000-4000-8000-000000000001";
+      const g1Runs401Deferred = deferred<Response>();
+      const g2Runs500Deferred = deferred<Response>();
+      let runsCallCount = 0;
+
+      const fetchMock: typeof fetch = (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("/api/v1/session")) {
+          return Promise.resolve(jsonResponse(sessionForRole("operator")));
+        }
+        if (url.endsWith("/api/v1/simulation-runs")) {
+          runsCallCount += 1;
+          if (runsCallCount === 1) {
+            return Promise.resolve(jsonResponse({ runs: [makeRun()], activeTariffId: tariffAId }));
+          }
+          if (runsCallCount === 2) {
+            return g1Runs401Deferred.promise;
+          }
+          if (runsCallCount === 3) {
+            return g2Runs500Deferred.promise;
+          }
+          return Promise.resolve(jsonResponse({ runs: [makeRun()], activeTariffId: tariffAId }));
+        }
+        if (url.endsWith("/api/v1/synthetic-scenarios")) {
+          return Promise.resolve(jsonResponse({ scenarios: [] }));
+        }
+        if (url.includes("/api/v1/dashboard")) {
+          return Promise.resolve(jsonResponse(makeDashboard()));
+        }
+        if (url.includes("/measurements")) {
+          return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+        }
+        return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+      };
+
+      const controller = createHanSessionController({ fetchImpl: fetchMock });
+      await controller.connect("operator-token-valid");
+
+      // P08: StrictMode unmount/remount & out-of-order stop calls leave only 1 timer loop
+      const cleanup1 = controller.startSessionPolling(2500);
+      cleanup1();
+      const cleanup2 = controller.startSessionPolling(2500);
+      // Calling stale cleanup1 again must NOT stop cleanup2's loop
+      cleanup1();
+
+      // Advance 2500ms -> single poll fires (runsCallCount === 2, paused at g1Runs401Deferred)
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(runsCallCount).toBe(2);
+
+      // Stop old loop & start fresh G3
+      cleanup2();
+      const cleanup3 = controller.startSessionPolling(2500);
+
+      // Advance 2500ms -> G3 fires (runsCallCount === 3, paused at g2Runs500Deferred)
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(runsCallCount).toBe(3);
+
+      // P05: Stale G2 returns delayed HTTP 401 -> MUST NOT clear connected session!
+      g1Runs401Deferred.resolve(jsonResponse({ error: "UNAUTHENTICATED" }, 401));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.getSnapshot().connected).toBe(true);
+      expect(controller.getSnapshot().error).toBeUndefined();
+
+      // P06: Stop G3 while g2Runs500Deferred pending -> Start G4 -> stale G3 rejects with 500 -> G4 backoff stays 2500ms (not 5000ms)
+      cleanup3();
+      const cleanup4 = controller.startSessionPolling(2500);
+      g2Runs500Deferred.resolve(jsonResponse({ error: "SERVER_ERROR" }, 500));
+      await vi.advanceTimersByTimeAsync(0);
+
+      const beforeHealthyTick = runsCallCount;
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(runsCallCount).toBe(beforeHealthyTick + 1);
+
+      cleanup4();
+      cleanup4(); // repeated stop is safe no-op
+    });
+
+    it("P09, P10: prevents in-generation polling response from reverting newer Admin tariff activation or newer active simulation run", async () => {
+      vi.useFakeTimers();
+
+      const tariffAId = "00000000-0000-4000-8000-000000000001";
+      const tariffBId = "00000000-0000-4000-8000-000000000002";
+      const tariffCId = "00000000-0000-4000-8000-000000000003";
+      const run1 = makeRun("SIM-0001-20261210T010000-RUN00001");
+      const run2 = {
+        ...makeRun("SIM-0001-20261210T020000-RUN00002"),
+        scenario_id: "normal_day",
+      };
+
+      const makeDashWithTariff = (runId: string, tariffId: string, name: string) => ({
+        ...makeDashboard(runId),
+        billing: {
+          excluded_net_export_wh: 0,
+          pricing_mode: "current_demonstration" as const,
+          tariff: {
+            id: tariffId,
+            name,
+            demonstration: true,
+            pricesMicroliraPerKWh: {
+              t1: 2_500_000,
+              t2: 3_500_000,
+              t3: 1_750_000,
+              distribution: 1_000_000,
+            },
+          },
+          bill: { totalMicrolira: 48_500_000, demonstration: true, tariffId },
+        },
+      });
+
+      // P09: Admin poll starts seeing tariffB -> waits on pollDashDeferred -> meanwhile Admin activates tariffC ->
+      // delayed pollDashDeferred resolving with tariffB must NOT overwrite tariffC.
+      let holdNextDash: ReturnType<typeof deferred<Response>> | null = null;
+      let serverTariff = { id: tariffAId, name: "Tarife A" };
+      let currentRunOnServer = run1;
+      let dashCalls = 0;
+
+      const adminFetchMock: typeof fetch = (input, init) => {
+        const url = requestUrl(input);
+        if (url.endsWith("/api/v1/session")) {
+          return Promise.resolve(jsonResponse(sessionForRole("admin")));
+        }
+        if (url.endsWith("/api/v1/simulation-runs")) {
+          return Promise.resolve(
+            jsonResponse({
+              runs: [currentRunOnServer],
+              activeTariffId: serverTariff.id,
+            }),
+          );
+        }
+        if (url.endsWith("/api/v1/synthetic-scenarios")) {
+          return Promise.resolve(jsonResponse({ scenarios: [] }));
+        }
+        if (url.endsWith("/api/v1/tariffs/active") && init?.method === "POST") {
+          const rawBody = typeof init.body === "string" ? init.body : "{}";
+          const body = JSON.parse(rawBody) as { tariffId: string };
+          serverTariff = { id: body.tariffId, name: "Yeni Tarife C" };
+          return Promise.resolve(
+            jsonResponse({
+              tariffId: serverTariff.id,
+              tariff: {
+                id: serverTariff.id,
+                name: serverTariff.name,
+                currency: "TRY",
+                validFrom: "2026-12-01T00:00:00+03:00",
+                demonstration: true,
+                pricesMicroliraPerKWh: {
+                  t1: 3_000_000,
+                  t2: 4_000_000,
+                  t3: 2_000_000,
+                  distribution: 1_000_000,
+                },
+                taxes: [],
+              },
+              selectedAt: "2026-12-10T01:40:00Z",
+              selectedBy: "admin-1",
+            }),
+          );
+        }
+        if (url.endsWith("/api/v1/synthetic-runs") && init?.method === "POST") {
+          currentRunOnServer = run2;
+          return Promise.resolve(
+            jsonResponse({ runId: run2.run_id, measurementCount: 1440, eventCount: 1 }, 201),
+          );
+        }
+        if (url.includes("/api/v1/dashboard")) {
+          dashCalls += 1;
+          if (holdNextDash) {
+            const pending = holdNextDash;
+            holdNextDash = null;
+            return pending.promise;
+          }
+          return Promise.resolve(
+            jsonResponse(
+              makeDashWithTariff(currentRunOnServer.run_id, serverTariff.id, serverTariff.name),
+            ),
+          );
+        }
+        if (url.includes("/measurements")) {
+          return Promise.resolve(jsonResponse({ measurements: makeSeries() }));
+        }
+        return Promise.resolve(jsonResponse({ error: "NOT_FOUND" }, 404));
+      };
+
+      const adminController = createHanSessionController({ fetchImpl: adminFetchMock });
+      await adminController.connect("admin-token-valid-01");
+      const stopAdmin = adminController.startSessionPolling(2500);
+
+      // P09: Server changes tariff to tariffB; poll pauses at p09Deferred; meanwhile Admin activates tariffC
+      const p09Deferred = deferred<Response>();
+      serverTariff = { id: tariffBId, name: "Tarife B" };
+      holdNextDash = p09Deferred;
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(dashCalls).toBe(2);
+
+      expect(await adminController.activateTariff(tariffCId)).toBe(true);
+      expect(adminController.getSnapshot().activeTariffId).toBe(tariffCId);
+      expect(adminController.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(tariffCId);
+
+      // Delayed poll response for tariffB on run1 arrives -> must NOT revert tariffC!
+      p09Deferred.resolve(
+        jsonResponse(makeDashWithTariff(run1.run_id, tariffBId, "Bayat Tarife B")),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(adminController.getSnapshot().activeTariffId).toBe(tariffCId);
+      expect(adminController.getSnapshot().dashboard?.billing?.bill?.tariffId).toBe(tariffCId);
+
+      // P10: Server changes tariff to tariffB; poll starts for run1 -> pauses at p10Deferred -> Admin creates run2 ->
+      // stale run1 response arrives -> must NOT overwrite run2!
+      const p10Deferred = deferred<Response>();
+      serverTariff = { id: tariffBId, name: "Tarife B" };
+      holdNextDash = p10Deferred;
+      await vi.advanceTimersByTimeAsync(2500);
+
+      await adminController.runSyntheticTest();
+      expect(adminController.getSnapshot().selectedRunId).toBe(run2.run_id);
+
+      p10Deferred.resolve(
+        jsonResponse(makeDashWithTariff(run1.run_id, tariffBId, "Bayat Tarife B")),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(adminController.getSnapshot().selectedRunId).toBe(run2.run_id);
+      expect(adminController.getSnapshot().dashboard?.run?.run_id).toBe(run2.run_id);
+
+      stopAdmin();
+    });
   });
 });
